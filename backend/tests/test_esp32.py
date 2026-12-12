@@ -1,0 +1,1270 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import os
+import time
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+os.environ.setdefault("DISABLE_MODEM_WORKERS", "1")
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from app.auth import CurrentUser, get_current_user, require_admin
+from app.routers import esp32 as esp32_router_mod
+from app.routers import sims as sims_router_mod
+from app.services.esp32_manager import (
+    Esp32Manager,
+    Esp32Session,
+    _decode_ef_msisdn_hex,
+    _extract_cnum_or_cpbr_number,
+    _extract_ussd_number,
+    generate_api_key,
+    hash_api_key,
+)
+import app.services.modem_manager as mm
+from app.services.modem_manager import ModemManager, SimModemWorker
+from app.services.multipart import split_multipart
+
+
+def _make_mock_get_conn(
+    fetchall_side_effect: list[Any] | None = None,
+    fetchone_side_effect: list[Any] | None = None,
+):
+    mock_cur = MagicMock()
+    mock_cur.execute = AsyncMock()
+    if fetchall_side_effect is not None:
+        mock_cur.fetchall = AsyncMock(side_effect=fetchall_side_effect)
+    else:
+        mock_cur.fetchall = AsyncMock(return_value=[])
+
+    if fetchone_side_effect is not None:
+        mock_cur.fetchone = AsyncMock(side_effect=fetchone_side_effect)
+    else:
+        mock_cur.fetchone = AsyncMock(return_value=None)
+
+    @asynccontextmanager
+    async def _cursor_cm():
+        yield mock_cur
+
+    mock_conn = MagicMock()
+    mock_conn.cursor = _cursor_cm
+    mock_conn.commit = AsyncMock()
+
+    @asynccontextmanager
+    async def _conn_cm():
+        yield mock_conn
+
+    return _conn_cm, mock_conn, mock_cur
+
+
+# ---------------------------------------------------------------------------
+# 1. Multipart splitter tests (`split_multipart`)
+# ---------------------------------------------------------------------------
+
+
+def test_split_multipart_gsm7_and_ucs2():
+    assert split_multipart("", unicode_flag=False) == [""]
+    assert split_multipart("Short GSM7", unicode_flag=False) == ["Short GSM7"]
+
+    # Long GSM-7 (>160 septets -> 153 septet chunks)
+    long_gsm = "A" * 200
+    parts_gsm = split_multipart(long_gsm, unicode_flag=False)
+    assert len(parts_gsm) == 2
+    assert len(parts_gsm[0]) == 153
+    assert len(parts_gsm[1]) == 47
+
+    # GSM-7 extended characters ('€' = 2 septets) cannot split across boundary
+    euro_text = "€" * 85  # 170 septets
+    parts_euro = split_multipart(euro_text, unicode_flag=False)
+    assert len(parts_euro) == 2
+    assert len(parts_euro[0]) == 76  # 76 * 2 = 152 septets (<= 153)
+    assert len(parts_euro[1]) == 9
+
+    # UCS-2 single and multipart (70 / 67 code units)
+    short_uni = "Καλημέρα 🚀"
+    assert split_multipart(short_uni, unicode_flag=True) == [short_uni]
+
+    long_uni = "Ω" * 140
+    parts_uni = split_multipart(long_uni, unicode_flag=True)
+    assert len(parts_uni) == 3
+    assert len(parts_uni[0]) == 67
+    assert len(parts_uni[1]) == 67
+    assert len(parts_uni[2]) == 6
+
+
+# ---------------------------------------------------------------------------
+# 2. Esp32Session & Esp32Manager Unit Tests
+# ---------------------------------------------------------------------------
+
+
+def test_esp32_keys_and_session_helpers():
+    raw, khash, prefix = generate_api_key()
+    assert raw.startswith("tcall_")
+    assert khash == hash_api_key(raw)
+    assert prefix == raw[:12]
+
+    sess = Esp32Session(node_id="tcall-01", phone_id="1000000001")
+    assert sess.is_online() is False
+    assert sess.endpoint_label() is None
+
+    # HTTP online within window
+    sess.transport = "http"
+    sess.last_seen_mono = time.monotonic()
+    sess.local_ip = "192.168.1.50"
+    sess.wifi_rssi = -62
+    assert sess.is_online() is True
+    assert sess.endpoint_label() == "HTTP 192.168.1.50 (-62 dBm)"
+
+    # WebSocket online
+    sess.ws = MagicMock()
+    assert sess.is_online() is True
+    assert sess.endpoint_label() == "WS 192.168.1.50 (-62 dBm)"
+
+    mgr = Esp32Manager()
+    assert mgr.is_node_online(None) is False
+    assert mgr.get_node_endpoint_label(None) is None
+    mgr.sessions["tcall-01"] = sess
+    assert mgr.is_node_online("tcall-01") is True
+    assert mgr.get_node_endpoint_label("tcall-01") == "WS 192.168.1.50 (-62 dBm)"
+
+    # Update phone_id on existing session
+    mgr.get_or_create_session("tcall-01", "1000000002")
+    assert sess.phone_id == "1000000002"
+    tel = mgr.get_node_telemetry("tcall-01")
+    assert tel["imei"] == "ESP32-tcall-01"
+    assert tel["wifi_rssi"] == -62
+
+
+def test_esp32_manager_db_and_provisioning():
+    async def _run():
+        mgr = Esp32Manager()
+
+        # 1. ensure_esp32_tables
+        conn_cm, mock_conn, _ = _make_mock_get_conn()
+        with patch("app.services.esp32_manager.get_conn", conn_cm):
+            await mgr.ensure_esp32_tables()
+            assert mock_conn.commit.called
+
+        # 2. authenticate_node (empty, not found, wrong key, valid key)
+        assert await mgr.authenticate_node("", "key") is None
+        conn_cm_none, _, _ = _make_mock_get_conn(fetchone_side_effect=[None])
+        with patch("app.services.esp32_manager.get_conn", conn_cm_none):
+            assert await mgr.authenticate_node("tcall-1", "key") is None
+
+        valid_hash = hash_api_key("secret_key_123")
+        db_row = {
+            "node_id": "tcall-1",
+            "label": "Office Relay",
+            "phone_id": "1011111111",
+            "api_key_hash": valid_hash,
+            "board_revision": "v1.4",
+        }
+        conn_cm_auth, _, _ = _make_mock_get_conn(fetchone_side_effect=[db_row, db_row])
+        with patch("app.services.esp32_manager.get_conn", conn_cm_auth):
+            assert await mgr.authenticate_node("tcall-1", "wrong_key") is None
+            auth_ok = await mgr.authenticate_node("tcall-1", "secret_key_123")
+            assert auth_ok is not None
+            assert auth_ok["node_id"] == "tcall-1"
+
+        # 3. provision_node validation & execution
+        with pytest.raises(ValueError, match="node_id must be"):
+            await mgr.provision_node("bad node id!")
+
+        conn_cm_prov, mock_conn_prov, _ = _make_mock_get_conn()
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_prov),
+            patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock) as mock_reload,
+        ):
+            res = await mgr.provision_node(
+                node_id="tcall-node-01",
+                label="Remote Relay",
+                phone_id=None,
+                board_revision="v1.4",
+                server_origin="http://192.168.1.10:8000",
+            )
+            assert res["node_id"] == "tcall-node-01"
+            assert res["phone_id"] == "tcall-node-01"
+            assert "ws://192.168.1.10:8000/api/esp32/ws" in res["config_h"]
+            assert res["firmware_config_h"] == res["config_h"]
+            mock_reload.assert_awaited_once_with("tcall-node-01")
+            assert mock_conn_prov.commit.called
+
+        # Test generate_config_h with bare hostname
+        cfg_bare = mgr.generate_config_h("node1", "key1", "v1.3", "sms.local")
+        assert 'wss://sms.local/api/esp32/ws' in cfg_bare
+
+        # 4. rotate_node_key (found & not found)
+        conn_cm_rot, _, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"node_id": "tcall-node-01", "label": "Remote", "phone_id": "tcall-node-01", "board_revision": "v1.4"},
+                None,
+            ]
+        )
+        with patch("app.services.esp32_manager.get_conn", conn_cm_rot):
+            rot = await mgr.rotate_node_key("tcall-node-01", "https://sms.example.com")
+            assert rot["node_id"] == "tcall-node-01"
+            assert "wss://sms.example.com/api/esp32/ws" in rot["config_h"]
+            with pytest.raises(KeyError):
+                await mgr.rotate_node_key("missing-node")
+
+        # 5. list_nodes & delete_node
+        now_dt = datetime(2026, 10, 18, 12, 0, 0, tzinfo=timezone.utc)
+        list_rows = [
+            {
+                "node_id": "tcall-node-01",
+                "label": "Remote Relay",
+                "phone_id": "tcall-node-01",
+                "api_key_prefix": "tcall_abc",
+                "board_revision": "v1.4",
+                "pmu_chip": "AXP192",
+                "firmware_version": "1.2.0",
+                "mac_address": "AA:BB:CC:DD:EE:FF",
+                "local_ip": "192.168.1.77",
+                "wifi_ssid": "OfficeWiFi",
+                "wifi_rssi": -58,
+                "free_heap": 180000,
+                "uptime_sec": 3600,
+                "battery_mv": 4120,
+                "battery_pct": 94,
+                "charging": True,
+                "imei": "860000000000001",
+                "imsi": "234150000000001",
+                "iccid": "893001",
+                "created_at": now_dt,
+                "last_seen_at": now_dt,
+                "sim_label": "Vodafone 1",
+                "sim_color": "#10b981",
+                "sim_active": True,
+            }
+        ]
+        conn_cm_list, _, _ = _make_mock_get_conn(fetchall_side_effect=[list_rows])
+        with patch("app.services.esp32_manager.get_conn", conn_cm_list):
+            nodes = await mgr.list_nodes()
+            assert len(nodes) == 1
+            assert nodes[0]["pmu_chip"] == "AXP192"
+
+        # Attach a mock WS before deleting (with cascade delete_sim=True)
+        sess = mgr.get_or_create_session("tcall-node-01")
+        sess.ws = AsyncMock()
+        conn_cm_del, _, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"phone_id": "tcall-node-01"},
+                {"phone_id": "tcall-node-01", "imsi": "", "device_path": "esp32://tcall-node-01"},
+                None,
+            ]
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_del),
+            patch.object(mm.modem_manager, "remove_worker", new_callable=AsyncMock) as mock_rm,
+        ):
+            assert await mgr.delete_node("tcall-node-01", delete_sim=True) is True
+            mock_rm.assert_awaited_once_with("tcall-node-01")
+            assert await mgr.delete_node("tcall-node-01") is False
+
+    asyncio.run(_run())
+
+
+def test_esp32_ws_commands_and_events():
+    async def _run():
+        mgr = Esp32Manager()
+        worker = MagicMock()
+        worker.wake_event = MagicMock()
+        worker._update_telemetry_db = AsyncMock()
+        worker._mark_offline_db = AsyncMock()
+        worker._process_incoming_messages = AsyncMock()
+        worker._process_status_reports = AsyncMock()
+        worker.started_at = None
+
+        with patch.dict(mm.modem_manager.workers, {"1000000001": worker}, clear=False):
+            ws1 = AsyncMock()
+            ws2 = AsyncMock()
+
+            # Pre-queue a pending command to verify attach_websocket flushes it
+            sess = mgr.get_or_create_session("node-1", "1000000001")
+            sess.pending_commands.append({"type": "ping", "cmd_id": "c1"})
+
+            await mgr.attach_websocket("node-1", "1000000001", ws1)
+            ws1.send_json.assert_awaited_once_with({"type": "ping", "cmd_id": "c1"})
+
+            # Attaching a new ws closes the previous one
+            await mgr.attach_websocket("node-1", "1000000001", ws2)
+            ws1.close.assert_awaited_once_with(code=1001)
+
+            # dispatch_command over active WebSocket
+            async def _auto_ack(envelope: dict[str, Any]):
+                cid = envelope["cmd_id"]
+                await mgr.handle_node_event(
+                    "node-1",
+                    {
+                        "type": "cmd_result",
+                        "cmd_id": cid,
+                        "ok": True,
+                        "tpmrs": [42, 43],
+                        "udh_ref": 7,
+                        "deleted": 3,
+                        "sim_used": 0,
+                        "sim_size": 30,
+                        "at_log": ">> AT+CMGS",
+                    },
+                )
+
+            ws2.send_json.side_effect = _auto_ack
+
+            # Test send_sms_via_node (multipart)
+            sent_parts = await mgr.send_sms_via_node(
+                node_id="node-1",
+                destination="+447711111111",
+                text="A" * 180,
+                unicode_flag=False,
+            )
+            assert len(sent_parts) == 2
+            assert sent_parts[0]["tpmr"] == 42
+            assert sent_parts[0]["udh"] == "050003070201"
+            assert sent_parts[1]["tpmr"] == 43
+            assert sent_parts[1]["udh"] == "050003070202"
+
+            # Test flush_sim_via_node
+            flush_res = await mgr.flush_sim_via_node("node-1", worker=worker)
+            assert flush_res == {"deleted": 3, "sim_used": 0, "sim_size": 30}
+            assert worker.sim_used == 0
+
+            # Test command failure when ok=False
+            async def _fail_ack(envelope: dict[str, Any]):
+                await mgr.handle_node_event(
+                    "node-1",
+                    {"type": "cmd_result", "cmd_id": envelope["cmd_id"], "ok": False, "error": "CMS ERROR 500"},
+                )
+
+            ws2.send_json.side_effect = _fail_ack
+            with pytest.raises(RuntimeError, match="CMS ERROR 500"):
+                await mgr.dispatch_command("node-1", "at", {"command": "AT"})
+
+            # Detach websocket -> marks session offline until next HTTP poll or WS reconnect
+            await mgr.detach_websocket("node-1", ws2)
+            assert sess.ws is None
+            assert sess.transport == "offline"
+            sess.transport = "http"
+            sess.last_seen_mono = time.monotonic()
+
+            # Dispatch command in HTTP mode queues in pending_commands
+            task = asyncio.create_task(mgr.dispatch_command("node-1", "ping", timeout=5.0))
+            await asyncio.sleep(0.02)
+            assert len(sess.pending_commands) == 1
+            queued_cmd = sess.pending_commands.popleft()
+            await mgr.handle_node_event("node-1", {"type": "cmd_result", "cmd_id": queued_cmd["cmd_id"], "ok": True})
+            res_http = await task
+            assert res_http["ok"] is True
+
+            # Offline dispatch raises RuntimeError
+            with pytest.raises(RuntimeError, match="is offline"):
+                await mgr.dispatch_command("offline-node", "ping")
+
+            # Test handle_node_event: at_log, call_ring, sms_received, delivery_report, telemetry
+            await mgr.handle_node_event("node-1", {"type": "at_log", "line": "AT+CSQ -> 21,0"})
+            await mgr.handle_node_event("node-1", {"type": "call_ring", "caller": "+447755555555", "action": "hangup"})
+            await mgr.handle_node_event(
+                "node-1",
+                {"type": "sms_received", "sender": "+447744444444", "text": "Hello ESP32", "smsc": "+4497100000"},
+            )
+            worker._process_incoming_messages.assert_awaited_once()
+
+            await mgr.handle_node_event(
+                "node-1",
+                {"type": "delivery_report", "tpmr": 42, "destination": "+447711111111", "delivery_status": 0},
+            )
+            worker._process_status_reports.assert_awaited_once()
+
+            # Telemetry update with CSQ, IMSI network lookup, CREG state, and DB persistence
+            conn_cm_tel, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "1000000001"}])
+            with patch("app.services.esp32_manager.get_conn", conn_cm_tel):
+                tel_ack = await mgr.handle_node_event(
+                    "node-1",
+                    {
+                        "type": "telemetry",
+                        "board_revision": "v1.4",
+                        "pmu_chip": "AXP192",
+                        "firmware_version": "1.0.0",
+                        "mac_address": "11:22:33:44:55:66",
+                        "local_ip": "192.168.1.88",
+                        "wifi_ssid": "MyWiFi",
+                        "wifi_rssi": -55,
+                        "free_heap": 195000,
+                        "uptime_sec": 120,
+                        "battery_mv": 4050,
+                        "battery_pct": 88,
+                        "charging": True,
+                        "usb_power": True,
+                        "battery_full": False,
+                        "battery_present": True,
+                        "vbus_mv": 4980,
+                        "battery_ma": 320,
+                        "sim_vbat_mv": 4120,
+                        "power_source": "USB (Charging)",
+                        "imei": "861111222233334",
+                        "imsi": "234159999999999",
+                        "iccid": "8930019999",
+                        "csq_rssi": 20,
+                        "creg_stat": 1,
+                        "sim_used": 2,
+                        "sim_size": 30,
+                        "modem_state": "Idle",
+                    },
+                )
+                assert tel_ack["ok"] is True
+                assert sess.net_name == "Vodafone"
+                assert sess.network_state == "Registered (Home)"
+                assert sess.signal_dbm == -73
+                assert sess.usb_power is True
+                assert sess.vbus_mv == 4980
+                assert sess.battery_ma == 320
+                assert sess.sim_vbat_mv == 4120
+                assert sess.power_source == "USB (Charging)"
+                worker._update_telemetry_db.assert_awaited()
+
+            # IP5306 UPS battery failover telemetry (battery_mv=0 -> None, battery_pct/charging still preserved!)
+            conn_cm_ip5306, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "1000000001"}])
+            with patch("app.services.esp32_manager.get_conn", conn_cm_ip5306):
+                await mgr.handle_node_event(
+                    "node-1",
+                    {
+                        "type": "telemetry",
+                        "pmu_chip": "IP5306 (v1.3)",
+                        "battery_mv": 0,
+                        "battery_pct": 75,
+                        "charging": False,
+                        "usb_power": False,
+                        "battery_full": False,
+                        "battery_present": True,
+                        "sim_vbat_mv": 3980,
+                        "power_source": "Battery",
+                    },
+                )
+                assert sess.battery_mv is None
+                assert sess.battery_pct == 75
+                assert sess.charging is False
+                assert sess.usb_power is False
+                assert sess.sim_vbat_mv == 3980
+                assert sess.power_source == "Battery"
+                tel_ip5306 = mgr.get_node_telemetry("node-1")
+                assert tel_ip5306["battery"] == 75
+                assert tel_ip5306["usb_power"] is False
+                assert tel_ip5306["power_source"] == "Battery"
+
+        # Test sms_received fallback DB insert when worker is not running, and telemetry IMSI auto-matching
+        sess_unbound = mgr.get_or_create_session("node-unbound", None)
+        conn_cm_fb, mock_conn_fb, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"phone_id": None},
+                {"phone_id": "1000000099"},
+            ]
+        )
+        with patch("app.services.esp32_manager.get_conn", conn_cm_fb):
+            await mgr.handle_node_event(
+                "node-unbound",
+                {"type": "telemetry", "imsi": "234101234567890", "csq_rssi": 99, "battery": 75},
+            )
+            assert sess_unbound.phone_id == "1000000099"
+            assert sess_unbound.net_name == "O2"
+            assert sess_unbound.signal == 0
+
+            await mgr.handle_node_event(
+                "node-unbound",
+                {"type": "sms_received", "sender": "1252", "text": "Καλημέρα", "coding": "Unicode_No_Compression"},
+            )
+            assert mock_conn_fb.commit.call_count >= 2
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 3. Router Tests (`/api/esp32/*` & `/api/sims/*` hardware commands)
+# ---------------------------------------------------------------------------
+
+
+def test_esp32_and_sims_hardware_routers():
+    test_app = FastAPI()
+    test_app.include_router(esp32_router_mod.router)
+    test_app.include_router(sims_router_mod.router)
+
+    admin_user = CurrentUser(id=1, username="admin", role="admin", allowed_sims=[])
+    test_app.dependency_overrides[require_admin] = lambda: admin_user
+    test_app.dependency_overrides[get_current_user] = lambda: admin_user
+
+    client = TestClient(test_app)
+
+    # 1. GET /api/esp32/nodes
+    with patch.object(esp32_router_mod.esp32_manager, "list_nodes", new_callable=AsyncMock, return_value=[{"node_id": "n1"}]):
+        r = client.get("/api/esp32/nodes")
+        assert r.status_code == 200
+        assert r.json() == [{"node_id": "n1"}]
+
+    # 2. POST /api/esp32/nodes (success & 400 ValueError)
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "provision_node",
+        new_callable=AsyncMock,
+        return_value={"node_id": "n1", "api_key": "k", "config_h": "// cfg", "firmware_config_h": "// cfg"},
+    ):
+        r_prov = client.post("/api/esp32/nodes", json={"node_id": "n1", "label": "Node 1", "color": "#10b981"})
+        assert r_prov.status_code == 200
+        assert r_prov.json()["ok"] is True
+
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "provision_node",
+        new_callable=AsyncMock,
+        side_effect=ValueError("invalid node_id"),
+    ):
+        r_prov_err = client.post("/api/esp32/nodes", json={"node_id": "n1"})
+        assert r_prov_err.status_code == 400
+
+    # 3. POST /api/esp32/nodes/{node_id}/rotate-key (success & 404 KeyError)
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "rotate_node_key",
+        new_callable=AsyncMock,
+        return_value={"node_id": "n1", "api_key": "k2", "config_h": "// cfg2"},
+    ):
+        r_rot = client.post("/api/esp32/nodes/n1/rotate-key", json={"server_origin": "https://sms.test"})
+        assert r_rot.status_code == 200
+        assert r_rot.json()["api_key"] == "k2"
+
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "rotate_node_key",
+        new_callable=AsyncMock,
+        side_effect=KeyError("not found"),
+    ):
+        assert client.post("/api/esp32/nodes/missing/rotate-key").status_code == 404
+
+    # 4. DELETE /api/esp32/nodes/{node_id} (success with delete_sim & 404)
+    with patch.object(esp32_router_mod.esp32_manager, "delete_node", new_callable=AsyncMock, side_effect=[True, False]) as mock_del:
+        r_del = client.delete("/api/esp32/nodes/n1?delete_sim=true")
+        assert r_del.status_code == 200
+        assert r_del.json()["delete_sim"] is True
+        mock_del.assert_any_await("n1", delete_sim=True)
+        assert client.delete("/api/esp32/nodes/n1").status_code == 404
+
+    # 4b. PATCH /api/esp32/nodes/{node_id} & POST /api/esp32/nodes/{node_id}/discover-number
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "rename_node",
+        new_callable=AsyncMock,
+        return_value={"ok": True, "old_node_id": "n1", "node_id": "n2", "label": "Roof", "phone_id": "6980000001"},
+    ):
+        r_ren = client.patch("/api/esp32/nodes/n1", json={"new_node_id": "n2", "label": "Roof", "phone_id": "6980000001"})
+        assert r_ren.status_code == 200
+        assert r_ren.json()["node_id"] == "n2"
+
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "discover_phone_number",
+        new_callable=AsyncMock,
+        return_value={"ok": True, "found": True, "phone_number": "+306980000001", "method": "cnum", "steps": []},
+    ):
+        r_disc = client.post("/api/esp32/nodes/n2/discover-number", json={"allow_ussd": True})
+        assert r_disc.status_code == 200
+        assert r_disc.json()["phone_number"] == "+306980000001"
+
+    # 5. POST /api/esp32/nodes/{node_id}/command (valid, invalid type 400, runtime error 503)
+    r_bad_cmd = client.post("/api/esp32/nodes/n1/command", json={"type": "invalid_cmd"})
+    assert r_bad_cmd.status_code == 400
+
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "dispatch_command",
+        new_callable=AsyncMock,
+        return_value={"ok": True, "response": "OK"},
+    ):
+        r_cmd = client.post("/api/esp32/nodes/n1/command", json={"type": "at", "payload": {"command": "AT"}})
+        assert r_cmd.status_code == 200
+        assert r_cmd.json()["result"]["response"] == "OK"
+
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "dispatch_command",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("offline"),
+    ):
+        assert client.post("/api/esp32/nodes/n1/command", json={"type": "ping"}).status_code == 503
+
+    # 6. POST /api/esp32/heartbeat & /api/esp32/events
+    sess = esp32_router_mod.esp32_manager.get_or_create_session("n1", "1000000001")
+    sess.pending_commands.append({"type": "ping", "cmd_id": "hb-1"})
+
+    with (
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "authenticate_node",
+            new_callable=AsyncMock,
+            side_effect=[None, {"node_id": "n1", "phone_id": "1000000001"}, {"node_id": "n1", "phone_id": "1000000001"}],
+        ),
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "handle_node_event",
+            new_callable=AsyncMock,
+            return_value={"ok": True},
+        ),
+    ):
+        assert client.post("/api/esp32/heartbeat", json={}).status_code == 401
+        r_hb = client.post(
+            "/api/esp32/heartbeat",
+            headers={"X-ESP32-Node": "n1", "Authorization": "Bearer secret"},
+            json={"csq_rssi": 18},
+        )
+        assert r_hb.status_code == 200
+        assert len(r_hb.json()["commands"]) == 1
+
+        r_ev = client.post(
+            "/api/esp32/events",
+            headers={"X-ESP32-Node": "n1", "X-ESP32-Key": "secret"},
+            json={"type": "at_log", "line": "OK"},
+        )
+        assert r_ev.status_code == 200
+
+    assert client.post("/api/esp32/events", content=b"not-json").status_code == 400
+
+    # 7. WebSocket /api/esp32/ws (header auth + ping + event, and hello frame auth)
+    with (
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "authenticate_node",
+            new_callable=AsyncMock,
+            return_value={"node_id": "n1", "phone_id": "1000000001"},
+        ),
+        patch.object(esp32_router_mod.esp32_manager, "handle_node_event", new_callable=AsyncMock, return_value={"ok": True}),
+    ):
+        with client.websocket_connect("/api/esp32/ws?node_id=n1&token=secret") as ws:
+            ack = ws.receive_json()
+            assert ack["type"] == "hello_ack"
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+            ws.send_json({"type": "telemetry", "csq_rssi": 22})
+
+    # WebSocket first-frame hello auth (success and unauthorized)
+    with (
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "authenticate_node",
+            new_callable=AsyncMock,
+            side_effect=[{"node_id": "n1", "phone_id": "1000000001"}, None],
+        ),
+        patch.object(esp32_router_mod.esp32_manager, "handle_node_event", new_callable=AsyncMock, return_value={"ok": True}),
+    ):
+        with client.websocket_connect("/api/esp32/ws") as ws:
+            ws.send_json({"type": "hello", "node_id": "n1", "api_key": "secret"})
+            ack = ws.receive_json()
+            assert ack["type"] == "hello_ack"
+
+        with client.websocket_connect("/api/esp32/ws") as ws:
+            ws.send_json({"type": "hello", "node_id": "n1", "api_key": "bad"})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+
+    # 8. /api/sims/{phone_id}/hard-reset, /ussd, /at-command
+    with patch.object(sims_router_mod.modem_manager, "hard_reset_modem", new_callable=AsyncMock, return_value={"ok": True, "action": "hard_reset"}):
+        assert client.post("/api/sims/1000000001/hard-reset").status_code == 200
+
+    with patch.object(sims_router_mod.modem_manager, "send_ussd", new_callable=AsyncMock, return_value={"ok": True, "code": "*131#", "reply": "Balance 10 EUR"}):
+        r_ussd = client.post("/api/sims/1000000001/ussd", json={"code": "*131#"})
+        assert r_ussd.status_code == 200
+        assert r_ussd.json()["reply"] == "Balance 10 EUR"
+
+    with patch.object(sims_router_mod.modem_manager, "send_at_command", new_callable=AsyncMock, return_value={"ok": True, "command": "AT+CSQ", "response": "+CSQ: 20,0"}):
+        r_at = client.post("/api/sims/1000000001/at-command", json={"command": "AT+CSQ"})
+        assert r_at.status_code == 200
+        assert r_at.json()["response"] == "+CSQ: 20,0"
+
+
+# ---------------------------------------------------------------------------
+# 4. ModemManager ESP32 Worker & Hardware Methods Tests
+# ---------------------------------------------------------------------------
+
+
+def test_modem_manager_esp32_worker_and_hardware_methods():
+    async def _run():
+        mgr = ModemManager()
+        w_esp = SimModemWorker(mgr, "1000000001", "2341500001", "esp32://tcall-01", enabled=True)
+        assert w_esp.is_esp32 is True
+        assert w_esp.esp32_node_id == "tcall-01"
+        mgr.workers["1000000001"] = w_esp
+
+        # 1. get_worker_status for ESP32 node
+        with (
+            patch("app.services.esp32_manager.esp32_manager.is_node_online", return_value=True),
+            patch("app.services.esp32_manager.esp32_manager.get_node_endpoint_label", return_value="WS 192.168.1.50"),
+        ):
+            st = mgr.get_worker_status("1000000001", "esp32://tcall-01")
+            assert st["is_esp32"] is True
+            assert st["esp32_node_id"] == "tcall-01"
+            assert st["device_present"] is True
+            assert st["symlink_target"] == "WS 192.168.1.50"
+
+        # 2. reinitialize_modem, flush_sim_buffer, hard_reset_modem, send_ussd, send_at_command on ESP32 worker
+        with (
+            patch("app.services.esp32_manager.esp32_manager.is_node_online", return_value=True),
+            patch("app.services.esp32_manager.esp32_manager.dispatch_command", new_callable=AsyncMock) as mock_disp,
+        ):
+            mock_disp.return_value = {"ok": True, "reply": "USSD OK", "response": "+CSQ: 21,0"}
+
+            await mgr.reinitialize_modem("1000000001")
+            mock_disp.assert_awaited_with("tcall-01", "reinit", timeout=25.0)
+
+            hr = await mgr.hard_reset_modem("1000000001")
+            assert hr["action"] == "hard_reset"
+
+            ussd_res = await mgr.send_ussd("1000000001", "*131#")
+            assert ussd_res["reply"] == "+CSQ: 21,0"
+
+            at_res = await mgr.send_at_command("1000000001", "AT+CSQ")
+            assert at_res["response"] == "+CSQ: 21,0"
+
+        with patch("app.services.esp32_manager.esp32_manager.flush_sim_via_node", new_callable=AsyncMock) as mock_flush:
+            mock_flush.return_value = {"deleted": 2, "sim_used": 0, "sim_size": 30}
+            f_res = await mgr.flush_sim_buffer("1000000001")
+            assert f_res["deleted"] == 2
+
+        # 3. Validation errors on send_ussd / send_at_command / missing SIM
+        with pytest.raises(ValueError, match="cannot be empty"):
+            await mgr.send_ussd("1000000001", "   ")
+        with pytest.raises(ValueError, match="must start with 'AT'"):
+            await mgr.send_at_command("1000000001", "HELP")
+        with (
+            patch("app.services.modem_manager.get_conn", _make_mock_get_conn(fetchone_side_effect=[None])[0]),
+            pytest.raises(RuntimeError, match="not found"),
+        ):
+            await mgr.hard_reset_modem("missing")
+
+        # 4. Detached worker rejects hardware commands cleanly
+        w_det = SimModemWorker(mgr, "1000000002", "2341500002", "", enabled=True)
+        mgr.workers["1000000002"] = w_det
+
+        conn_cm_det, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"device_path": ""}] * 3)
+        with patch("app.services.modem_manager.get_conn", conn_cm_det):
+            with pytest.raises(RuntimeError):
+                await mgr.hard_reset_modem("1000000002")
+            with pytest.raises(RuntimeError):
+                await mgr.send_ussd("1000000002", "*131#")
+            with pytest.raises(RuntimeError):
+                await mgr.send_at_command("1000000002", "AT")
+
+        # 6. ESP32 _process_outbound_queue and _run_loop (offline -> online -> stop)
+        queued_rows = [
+            {
+                "id": 10,
+                "gammu_id": 500,
+                "destination": "+447711111111",
+                "text_decoded": "Hello from ESP32 worker",
+                "created_by_username": "admin",
+            }
+        ]
+        conn_cm_q, mock_conn_q, _ = _make_mock_get_conn(fetchall_side_effect=[queued_rows])
+        with (
+            patch("app.services.modem_manager.get_conn", conn_cm_q),
+            patch(
+                "app.services.esp32_manager.esp32_manager.send_sms_via_node",
+                new_callable=AsyncMock,
+                return_value=[{"seq_pos": 1, "tpmr": 12, "coding": "Default_No_Compression", "udh": "", "text": "Hello from ESP32 worker"}],
+            ) as mock_send_via,
+        ):
+            await w_esp._process_outbound_queue()
+            mock_send_via.assert_awaited_once()
+            assert mock_conn_q.commit.called
+
+        # Test _run_loop ESP32 branch (first iteration offline, second iteration online, then stop)
+        online_states = iter([False, True])
+
+        def _fake_online(_nid: str):
+            try:
+                return next(online_states)
+            except StopIteration:
+                w_esp._stop_requested = True
+                return True
+
+        w_esp._connected = True
+        w_esp.wake_event.set()
+        with (
+            patch("app.services.esp32_manager.esp32_manager.is_node_online", side_effect=_fake_online),
+            patch("app.services.esp32_manager.esp32_manager.get_node_telemetry", return_value={"imei": "123"}),
+            patch.object(w_esp, "_mark_offline_db", new_callable=AsyncMock),
+            patch.object(w_esp, "_update_telemetry_db", new_callable=AsyncMock),
+            patch.object(w_esp, "_process_outbound_queue", new_callable=AsyncMock, side_effect=lambda: setattr(w_esp, "_stop_requested", True)),
+            patch("app.services.modem_manager.asyncio.wait_for", new_callable=AsyncMock),
+        ):
+            await w_esp._run_loop()
+            assert w_esp.active_state == "active"
+
+    asyncio.run(_run())
+
+
+def test_esp32_rename_and_five_stage_phone_discovery():
+    # Unit-test MSISDN parsers
+    assert _extract_cnum_or_cpbr_number('+CNUM: "Own","+306981234567",145\r\nOK') == "+306981234567"
+    assert _extract_cnum_or_cpbr_number('+CPBR: 1,"6981234567",129,"MySIM"\r\nOK') == "6981234567"
+    # EF_MSISDN (0x6F40) BCD decode: +306981234567 -> len=7 (1 TON + 6 BCD bytes), TON=91, BCD=03 96 18 32 54 76
+    ef_hex = ("FF" * 14) + "07" + "91" + "039618325476" + ("FF" * 6)
+    assert _decode_ef_msisdn_hex(f'+CRSM: 144,0,"{ef_hex}"\r\nOK') == "+306981234567"
+    # USSD UCS-2 hex decode ("Your number is +306981234567")
+    ucs2_hex = "Your number is +306981234567".encode("utf-16-be").hex().upper()
+    num, readable = _extract_ussd_number(f'+CUSD: 0,"{ucs2_hex}",72')
+    assert num == "+306981234567"
+    assert "Your number is" in readable
+
+    async def _run():
+        mgr = Esp32Manager()
+        sess = mgr.get_or_create_session("tcall-old", "tcall-old")
+        sess.ws = AsyncMock()
+        sess.imsi = "202010000000001"
+        sess.net_name = "Cosmote"
+
+        # 1. rename_node (label + node_id + phone_id + live NVS push)
+        conn_cm_ren, mock_conn_ren, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"node_id": "tcall-old", "label": "Old", "phone_id": "tcall-old", "imsi": "202010000000001"},
+                None,  # new_node_id free
+                None,  # new_phone_id free
+                {
+                    "phone_id": "tcall-old",
+                    "label": "Old",
+                    "color": "#10b981",
+                    "imsi": "202010000000001",
+                    "active": True,
+                    "forward_enabled": True,
+                    "forward_emails": [],
+                    "forward_sender": "SMS <noreply@example.com>",
+                    "created_at": datetime.now(timezone.utc),
+                },
+            ]
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_ren),
+            patch.object(mgr, "dispatch_command", new_callable=AsyncMock, return_value={"ok": True}) as mock_disp,
+            patch.object(mm.modem_manager, "remove_worker", new_callable=AsyncMock) as mock_rm_w,
+            patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock) as mock_rel_w,
+        ):
+            ren = await mgr.rename_node("tcall-old", new_node_id="tcall-roof", label="Roof SIM", phone_id="6981234567")
+            assert ren["ok"] is True
+            assert ren["node_id"] == "tcall-roof"
+            assert ren["phone_id"] == "6981234567"
+            assert ren["pushed_to_device"] is True
+            assert "tcall-roof" in mgr.sessions and "tcall-old" not in mgr.sessions
+            mock_disp.assert_awaited_with("tcall-old", "set_config", {"node_id": "tcall-roof"}, timeout=12.0, raise_on_error=False)
+            mock_rm_w.assert_awaited_once_with("tcall-old")
+            mock_rel_w.assert_awaited_once_with("6981234567")
+            assert mock_conn_ren.commit.called
+
+        # 2. discover_phone_number Stage 1 (AT+CNUM)
+        with patch.object(mgr, "dispatch_command", new_callable=AsyncMock, return_value={"response": '+CNUM: "Own","+306981234567",145\r\nOK'}):
+            d1 = await mgr.discover_phone_number("tcall-roof")
+            assert d1["found"] is True
+            assert d1["method"] == "cnum"
+            assert d1["phone_number"] == "+306981234567"
+
+        # 3. discover_phone_number Stage 4 (Missed Call +CLIP) when Stages 1-3 empty
+        peer_w = MagicMock()
+        peer_w.enabled = True
+        peer_w._connected = True
+        peer_w.is_esp32 = False
+        peer_w.wake_event = MagicMock()
+
+        async def _fake_dispatch_call(_nid: str, cmd_type: str, payload: dict[str, Any] | None = None, **_kw: Any):
+            cmd = (payload or {}).get("cmd") or (payload or {}).get("command") or ""
+            if cmd.startswith("ATD"):
+                asyncio.get_running_loop().call_soon(mgr.notify_incoming_call, "6980000099", "+306987654321")
+                return {"response": "OK"}
+            return {"response": "OK"}
+
+        with (
+            patch.dict(mm.modem_manager.workers, {"6980000099": peer_w}, clear=False),
+            patch.object(mgr, "dispatch_command", side_effect=_fake_dispatch_call),
+        ):
+            d4 = await mgr.discover_phone_number("tcall-roof", peer_phone_id="6980000099", allow_ussd=False, allow_call=True, allow_sms=True)
+            assert d4["found"] is True
+            assert d4["method"] == "missed_call"
+            assert d4["phone_number"] == "+306987654321"
+
+        # 4. discover_phone_number Stage 5 (SMS Loopback fallback)
+        async def _fake_send_sms(_nid: str, _dest: str, text: str, **_kw: Any):
+            asyncio.get_running_loop().call_soon(mgr.notify_incoming_sms, "6980000099", "+306989999999", text)
+            return [{"seq_pos": 1, "tpmr": 1, "coding": "Default_No_Compression", "udh": "", "text": text}]
+
+        with (
+            patch.dict(mm.modem_manager.workers, {"6980000099": peer_w}, clear=False),
+            patch.object(mgr, "dispatch_command", new_callable=AsyncMock, return_value={"response": "OK"}),
+            patch.object(mgr, "send_sms_via_node", side_effect=_fake_send_sms),
+        ):
+            d5 = await mgr.discover_phone_number("tcall-roof", peer_phone_id="6980000099", allow_ussd=False, allow_call=False, allow_sms=True)
+            assert d5["found"] is True
+            assert d5["method"] == "sms_loopback"
+            assert d5["phone_number"] == "+306989999999"
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 7. Phone Profile Device Attachment (ESP32 / Go Agent Modem / Detached)
+# ---------------------------------------------------------------------------
+
+
+def test_attach_and_detach_profile_device_preserves_messages_and_settings():
+    from app.routers import system as system_router_mod
+
+    async def _run():
+        mgr = Esp32Manager()
+        base_sim = {
+            "phone_id": "306981234567",
+            "label": "Vodafone Main",
+            "color": "#10b981",
+            "imsi": "202051234567890",
+            "device_path": "agent://rpi-01/202051234567890",
+            "active": True,
+            "forward_enabled": True,
+            "forward_emails": ["ops@example.com"],
+            "forward_sender": "SMS <sms@example.com>",
+        }
+
+        # 1. Attach existing ESP32 node (cleaning empty auto-created placeholder 'tcall-01')
+        updated_esp_sim = {**base_sim, "device_path": "esp32://tcall-01"}
+        conn_cm, _, mock_cur = _make_mock_get_conn(
+            fetchone_side_effect=[
+                base_sim,  # SELECT * FROM sim WHERE phone_id
+                {"node_id": "tcall-01", "label": "Roof", "phone_id": "tcall-01", "board_revision": "v1.4", "imsi": ""},
+                {"total_refs": 0},  # empty placeholder check
+                updated_esp_sim,  # UPDATE sim RETURNING *
+            ],
+            fetchall_side_effect=[
+                [],  # previously bound esp32 nodes for pid
+                [],  # extra sim rows pointing to esp32://tcall-01
+            ],
+        )
+
+        sess = mgr.get_or_create_session("tcall-01", "tcall-01")
+        sess.transport = "http"
+        sess.last_seen_mono = time.monotonic()
+
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch("app.services.modem_manager.modem_manager.reload_sim", new_callable=AsyncMock) as mock_reload,
+            patch("app.services.modem_manager.modem_manager.remove_worker", new_callable=AsyncMock) as mock_remove_worker,
+            patch("app.services.system_manager.get_sim_service_status", new_callable=AsyncMock, return_value={"service_active": "active", "is_esp32": True}),
+        ):
+            res = await mgr.attach_device_to_profile(
+                "306981234567",
+                "esp32",
+                esp32_node_id="tcall-01",
+                remove_empty_placeholder=True,
+            )
+
+        assert res["ok"] is True
+        assert res["old_device_type"] == "agent"
+        assert res["device_type"] == "esp32"
+        assert res["device_path"] == "esp32://tcall-01"
+        assert res["removed_placeholder_phone_id"] == "tcall-01"
+        assert res["sim"]["label"] == "Vodafone Main"
+        assert res["sim"]["forward_emails"] == ["ops@example.com"]
+        assert mgr.sessions["tcall-01"].phone_id == "306981234567"
+        mock_remove_worker.assert_awaited_once_with("tcall-01")
+        mock_reload.assert_awaited_once_with("306981234567")
+
+        sqls = [str(call.args[0]) for call in mock_cur.execute.call_args_list]
+        update_sim_sql = [s for s in sqls if "UPDATE sim" in s and "RETURNING *" in s][0]
+        assert "label" not in update_sim_sql
+        assert "forward_" not in update_sim_sql
+        assert not any("UPDATE inbox" in s or "DELETE FROM inbox" in s or ("sms_status_log" in s and "UPDATE" in s) for s in sqls)
+
+        # 2. Attach ESP32 node bound to a profile that HAS messages (must detach cleanly, NEVER delete)
+        conn_cm2, _, mock_cur2 = _make_mock_get_conn(
+            fetchone_side_effect=[
+                base_sim,
+                {"node_id": "tcall-02", "label": "Backup", "phone_id": "tcall-02", "board_revision": "v1.3", "imsi": ""},
+                {"total_refs": 14},
+                {**base_sim, "device_path": "esp32://tcall-02"},
+            ],
+            fetchall_side_effect=[[], []],
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm2),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch("app.services.modem_manager.modem_manager.reload_sim", new_callable=AsyncMock) as mock_reload2,
+            patch("app.services.modem_manager.modem_manager.remove_worker", new_callable=AsyncMock) as mock_remove2,
+            patch("app.services.system_manager.get_sim_service_status", new_callable=AsyncMock, return_value={"service_active": "active", "is_esp32": True}),
+        ):
+            res2 = await mgr.attach_device_to_profile("306981234567", "esp32", esp32_node_id="tcall-02")
+
+        assert res2["removed_placeholder_phone_id"] is None
+        assert res2["detached_previous_phone_ids"] == ["tcall-02"]
+        mock_remove2.assert_not_awaited()
+        assert mock_reload2.await_count == 2
+        assert not any("DELETE FROM sim" in str(c.args[0]) for c in mock_cur2.execute.call_args_list)
+
+        # 3. Attach brand-new ESP32 node inline (returns config_h + API key)
+        conn_cm3, _, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                base_sim,
+                None,
+                {**base_sim, "device_path": "esp32://tcall-new"},
+            ],
+            fetchall_side_effect=[[]],
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm3),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch("app.services.modem_manager.modem_manager.reload_sim", new_callable=AsyncMock),
+            patch("app.services.system_manager.get_sim_service_status", new_callable=AsyncMock, return_value={"service_active": "active", "is_esp32": True}),
+        ):
+            res3 = await mgr.attach_device_to_profile(
+                "306981234567",
+                "esp32",
+                esp32_node_id="tcall-new",
+                create_new_node=True,
+                board_revision="v1.4",
+                server_origin="https://sms.test.local",
+            )
+        assert res3["created_node"] is True
+        assert res3["api_key"].startswith("tcall_")
+        assert '#define TCALL_NODE_ID       "tcall-new"' in res3["config_h"]
+        assert 'wss://sms.test.local/api/esp32/ws' in res3["config_h"]
+
+        # 4. Detach device ('none') — keeps profile, messages & settings; unbinds ESP32 cleanly
+        detached_sim = {**base_sim, "device_path": ""}
+        conn_cm_det, _, _ = _make_mock_get_conn(
+            fetchone_side_effect=[updated_esp_sim, detached_sim],
+            fetchall_side_effect=[[{"node_id": "tcall-01"}]],
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_det),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch("app.services.modem_manager.modem_manager.reload_sim", new_callable=AsyncMock) as mock_reload_det,
+            patch("app.services.system_manager.get_sim_service_status", new_callable=AsyncMock, return_value={"service_active": "inactive", "device_type": "none"}),
+        ):
+            res_det = await mgr.attach_device_to_profile("306981234567", "none", keep_esp32_node=True)
+
+        assert res_det["ok"] is True
+        assert res_det["old_device_type"] == "esp32"
+        assert res_det["device_type"] == "none"
+        assert res_det["device_path"] == ""
+        assert res_det["unbound_esp32_nodes"] == ["tcall-01"]
+        assert mgr.sessions["tcall-01"].phone_id is None
+        mock_reload_det.assert_awaited_once_with("306981234567")
+
+        # 5. Attach Go Agent modem (carries forward IMSI, unbinds ESP32, detaches conflicting profile)
+        esp_sim_no_imsi = {**base_sim, "imsi": "", "device_path": "esp32://tcall-01"}
+        agent_sim_after = {**base_sim, "imsi": "202059999999999", "device_path": "agent://rpi-01/202059999999999"}
+        conn_cm4, _, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                esp_sim_no_imsi,
+                {"agent_id": "rpi-01", "modem_key": "202059999999999", "imsi": "202059999999999", "phone_id": "306900000000"},
+                agent_sim_after,
+            ],
+            fetchall_side_effect=[
+                [{"node_id": "tcall-01"}],  # bound esp32 nodes
+                [],  # extra sim rows pointing to agent://rpi-01/202059999999999
+            ],
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm4),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch("app.services.modem_manager.modem_manager.reload_sim", new_callable=AsyncMock) as mock_reload_conflict,
+            patch("app.services.system_manager.get_sim_service_status", new_callable=AsyncMock, return_value={"service_active": "active", "is_agent": True}),
+        ):
+            res4 = await mgr.attach_device_to_profile(
+                "306981234567",
+                "agent",
+                agent_id="rpi-01",
+                modem_key="202059999999999",
+                keep_esp32_node=True,
+            )
+
+        assert res4["ok"] is True
+        assert res4["old_device_type"] == "esp32"
+        assert res4["device_type"] == "agent"
+        assert res4["device_path"] == "agent://rpi-01/202059999999999"
+        assert res4["imsi"] == "202059999999999"
+        assert res4["unbound_esp32_nodes"] == ["tcall-01"]
+        assert res4["detached_previous_phone_ids"] == ["306900000000"]
+        assert mock_reload_conflict.await_count == 2
+
+        # 6. Reject invalid agent_id
+        with pytest.raises(ValueError, match="agent_id"):
+            await mgr.attach_device_to_profile("306981234567", "agent", agent_id="../bad", modem_key="123")
+
+        # 7. Unattached ESP32 provisioning (create_sim=False does NOT create dummy SIM profile)
+        conn_cm_unatt, _, mock_cur_unatt = _make_mock_get_conn()
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_unatt),
+            patch("app.services.modem_manager.modem_manager.reload_sim", new_callable=AsyncMock) as mock_reload_u,
+        ):
+            res_u = await mgr.provision_node(node_id="tcall-bare", label="Bench", phone_id=None, create_sim=False)
+        assert res_u["phone_id"] is None
+        mock_reload_u.assert_not_awaited()
+        assert not any("INSERT INTO sim" in str(c.args[0]) for c in mock_cur_unatt.execute.call_args_list)
+
+        # 8. Router HTTP tests for PUT /api/system/sims/{phone_id}/device (200, 404, 409)
+        app = FastAPI()
+        app.include_router(system_router_mod.router)
+        app.dependency_overrides[require_admin] = lambda: CurrentUser(id=1, username="admin", role="admin", allowed_sims=[])
+        client = TestClient(app)
+
+        with patch.object(
+            system_router_mod.esp32_manager,
+            "attach_device_to_profile",
+            new_callable=AsyncMock,
+            return_value={"ok": True, "phone_id": "306981234567", "device_type": "esp32", "device_path": "esp32://tcall-01"},
+        ):
+            r_ok = client.put("/api/system/sims/306981234567/device", json={"device_type": "esp32", "esp32_node_id": "tcall-01"})
+            assert r_ok.status_code == 200
+            assert r_ok.json()["device_path"] == "esp32://tcall-01"
+
+        with patch.object(
+            system_router_mod.esp32_manager,
+            "attach_device_to_profile",
+            new_callable=AsyncMock,
+            side_effect=KeyError("Phone profile not found"),
+        ):
+            assert client.put("/api/system/sims/missing/device", json={"device_type": "none"}).status_code == 404
+
+        with patch.object(
+            system_router_mod.esp32_manager,
+            "attach_device_to_profile",
+            new_callable=AsyncMock,
+            side_effect=FileExistsError("already exists"),
+        ):
+            assert client.put(
+                "/api/system/sims/306981234567/device",
+                json={"device_type": "esp32", "esp32_node_id": "tcall-01", "create_new_node": True},
+            ).status_code == 409
+
+        # 9. Rename phone profile preserving messages, RBAC, settings, and attached device
+        conn_cm_ren, _, mock_cur_ren = _make_mock_get_conn(
+            fetchone_side_effect=[
+                updated_esp_sim,  # SELECT * FROM sim WHERE phone_id = old
+                None,             # SELECT phone_id FROM sim WHERE phone_id = new
+            ]
+        )
+        mgr.sessions["tcall-01"].phone_id = "306981234567"
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_ren),
+            patch("app.services.modem_manager.modem_manager.remove_worker", new_callable=AsyncMock) as mock_rm_ren,
+            patch("app.services.modem_manager.modem_manager.reload_sim", new_callable=AsyncMock) as mock_rl_ren,
+        ):
+            ren = await mgr.rename_phone_profile("306981234567", "6981234567")
+        assert ren["ok"] is True
+        assert ren["old_phone_id"] == "306981234567"
+        assert ren["phone_id"] == "6981234567"
+        assert mgr.sessions["tcall-01"].phone_id == "6981234567"
+        mock_rm_ren.assert_awaited_once_with("306981234567")
+        mock_rl_ren.assert_awaited_once_with("6981234567")
+        ren_sqls = [str(c.args[0]) for c in mock_cur_ren.execute.call_args_list]
+        assert any('UPDATE inbox SET "RecipientID"' in s for s in ren_sqls)
+        assert any("UPDATE outbound_message SET phone_id" in s for s in ren_sqls)
+        assert any("UPDATE agent_modem SET phone_id" in s for s in ren_sqls)
+        assert not any("sms_status_log" in s for s in ren_sqls)
+
+        with patch.object(
+            system_router_mod.esp32_manager,
+            "rename_phone_profile",
+            new_callable=AsyncMock,
+            return_value={"ok": True, "old_phone_id": "306981234567", "phone_id": "6981234567", "device_path": "esp32://tcall-01"},
+        ):
+            r_ren = client.post("/api/system/sims/306981234567/rename", json={"new_phone_id": "6981234567"})
+            assert r_ren.status_code == 200
+            assert r_ren.json()["phone_id"] == "6981234567"
+
+    asyncio.run(_run())
+
+
+def test_patch_sim_imsi_preserves_esp32_and_detached_device_path():
+    app = FastAPI()
+    app.include_router(sims_router_mod.router)
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(id=1, username="admin", role="admin", allowed_sims=[])
+    client = TestClient(app)
+
+    for dev_path in ("esp32://tcall-01", "agent://rpi-01/202051234567890", ""):
+        sim_row = {
+            "phone_id": "306981234567",
+            "label": "Roof SIM",
+            "color": "#10b981",
+            "imsi": "202051234567890",
+            "device_path": dev_path,
+            "active": True,
+            "forward_enabled": True,
+            "forward_emails": ["ops@example.com"],
+            "forward_sender": "sms@example.com",
+        }
+        conn_cm, _, mock_cur = _make_mock_get_conn(fetchone_side_effect=[sim_row, sim_row])
+
+        with (
+            patch("app.routers.sims.get_conn", conn_cm),
+            patch("app.routers.sims.modem_manager.reload_sim", new_callable=AsyncMock),
+        ):
+            r = client.patch("/api/sims/306981234567", json={"label": "Roof SIM", "imsi": "202051234567890"})
+            assert r.status_code == 200
+
+        sqls = [str(c.args[0]) for c in mock_cur.execute.call_args_list]
+        assert not any("SET device_path" in s for s in sqls)
+
+
+def test_unbound_esp32_telemetry_does_not_steal_usb_sim():
+    """An unbound ESP32 node reporting the same IMSI as a USB SIM must not rebind or overwrite USB telemetry."""
+    async def _run():
+        mgr = Esp32Manager()
+        # Simulate stale in-memory binding before DB tells us node was unbound (phone_id=None)
+        sess = mgr.get_or_create_session("tcall-unbound", "306981234567")
+        usb_worker = MagicMock()
+        usb_worker.is_esp32 = False
+        usb_worker.esp32_node_id = None
+        usb_worker.network_state = "Registered (Home)"
+        usb_worker._update_telemetry_db = AsyncMock()
+        fake_mm = MagicMock()
+        fake_mm.workers = {"306981234567": usb_worker}
+
+        conn_cm, _, mock_cur = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"phone_id": None},  # UPDATE esp32_node RETURNING phone_id (unbound in DB)
+                None,                # SELECT phone_id FROM sim ... (USB SIM excluded by SQL filter)
+            ]
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch("app.services.modem_manager.modem_manager", fake_mm),
+        ):
+            await mgr.handle_node_event(
+                "tcall-unbound",
+                {
+                    "type": "telemetry",
+                    "imsi": "202051234567890",
+                    "network_state": "Searching...",
+                    "signal": 0,
+                },
+            )
+
+        assert sess.phone_id is None
+        assert usb_worker.network_state == "Registered (Home)"
+        usb_worker._update_telemetry_db.assert_not_awaited()
+        # Confirm the auto-match SQL explicitly excludes local USB device_paths
+        sqls = [str(c.args[0]) for c in mock_cur.execute.call_args_list]
+        match_sql = [s for s in sqls if "SELECT phone_id FROM sim" in s][0]
+        assert "device_path LIKE 'esp32://%%'" in match_sql
+
+        # Even if DB still returned a phone_id whose worker is now USB, telemetry sync must skip it
+        conn_cm_race, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "306981234567"}])
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_race),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch("app.services.modem_manager.modem_manager", fake_mm),
+        ):
+            await mgr.handle_node_event(
+                "tcall-unbound",
+                {"type": "telemetry", "network_state": "Offline", "signal": 0},
+            )
+        assert usb_worker.network_state == "Registered (Home)"
+        usb_worker._update_telemetry_db.assert_not_awaited()
+
+    asyncio.run(_run())

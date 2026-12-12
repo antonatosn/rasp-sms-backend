@@ -1,0 +1,255 @@
+name: CI — Backend Quality, Security & Tests
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-ci:
+    name: Backend (Python 3.12 + Ruff + Bandit + Pip-Audit + Pytest >85% Cov)
+    runs-on: ubuntu-latest
+    outputs:
+      backend_cov: ${{ steps.metrics.outputs.backend_cov }}
+      backend_passed: ${{ steps.metrics.outputs.backend_passed }}
+      backend_total: ${{ steps.metrics.outputs.backend_total }}
+      ruff_ok: ${{ steps.ruff.outcome == 'success' }}
+      security_ok: ${{ steps.bandit.outcome == 'success' && steps.pip_audit.outcome == 'success' }}
+      fastapi_ver: ${{ steps.metrics.outputs.fastapi_ver }}
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: smsapp
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: sms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://smsapp:testpassword@127.0.0.1:5432/sms
+      INITIAL_ADMIN_USER: admin
+      INITIAL_ADMIN_PASSWORD: admin1234
+      DISABLE_MODEM_WORKERS: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies & code health tools
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pytest-cov ruff bandit pip-audit
+
+      - name: Initialize PostgreSQL schema & seed test SIM
+        working-directory: backend
+        env:
+          PGPASSWORD: testpassword
+        run: |
+          psql -h 127.0.0.1 -U smsapp -d sms -v ON_ERROR_STOP=1 -f sql/001_gammu.sql
+          psql -h 127.0.0.1 -U smsapp -d sms -v ON_ERROR_STOP=1 -f sql/002_app.sql
+          psql -h 127.0.0.1 -U smsapp -d sms -v ON_ERROR_STOP=1 -c "
+            INSERT INTO sim (phone_id, label, color, imsi, device_path, active, forward_enabled, forward_emails)
+            VALUES
+              ('1000000001', 'SIM 1 (1000000001)', '#10b981', '001010000000001', 'agent://rpi-ci/001010000000001', true, true, ARRAY['test@example.com']),
+              ('1000000002', 'SIM 2 (1000000002)', '#3b82f6', '001010000000002', 'agent://rpi-ci/001010000000002', true, true, ARRAY['test@example.com']),
+              ('1000000003', 'SIM 3 (1000000003)', '#8b5cf6', '001010000000003', 'agent://rpi-ci/001010000000003', true, true, ARRAY['test@example.com']),
+              ('1000000004', 'SIM 4 (1000000004)', '#64748b', '001010000000004', 'agent://rpi-ci/001010000000004', false, true, ARRAY['test@example.com'])
+            ON CONFLICT (phone_id) DO NOTHING;
+          "
+
+      - name: Lint with Ruff (syntax & undefined symbols)
+        id: ruff
+        working-directory: backend
+        run: ruff check app/ tests/ scripts/ --select=E9,F63,F7,F82
+
+      - name: Security Scan with Bandit (SAST High severity/confidence)
+        id: bandit
+        working-directory: backend
+        run: bandit -r app/ -lll -iii
+
+      - name: Dependency Vulnerability Audit (pip-audit)
+        id: pip_audit
+        working-directory: backend
+        run: pip-audit -r requirements.txt
+
+      - name: Run Backend Test Suite with Coverage Gate (>85%)
+        working-directory: backend
+        run: |
+          PYTHONPATH=. pytest -v \
+            --cov=app \
+            --cov=scripts \
+            --cov-report=term-missing \
+            --cov-report=markdown:coverage.md \
+            --cov-report=xml:coverage.xml \
+            --junitxml=junit.xml \
+            --cov-fail-under=85
+
+      - name: Extract Live Backend Metrics & Publish Summary
+        id: metrics
+        if: always()
+        working-directory: backend
+        run: |
+          if [ -f coverage.md ]; then
+            echo "## Backend Test Coverage Report" >> "$GITHUB_STEP_SUMMARY"
+            cat coverage.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import xml.etree.ElementTree as ET
+          import os, fastapi
+          cov_pct = "0.0"
+          if os.path.exists("coverage.xml"):
+              root = ET.parse("coverage.xml").getroot()
+              cov_pct = f"{float(root.attrib.get('line-rate', 0.0)) * 100:.1f}"
+          total, passed = 0, 0
+          if os.path.exists("junit.xml"):
+              jroot = ET.parse("junit.xml").getroot()
+              suites = jroot.findall("testsuite") if jroot.tag == "testsuites" else [jroot]
+              for s in suites:
+                  t = int(s.attrib.get("tests", 0))
+                  f = int(s.attrib.get("failures", 0)) + int(s.attrib.get("errors", 0)) + int(s.attrib.get("skipped", 0))
+                  total += t
+                  passed += (t - f)
+          print(f"backend_cov={cov_pct}")
+          print(f"backend_passed={passed}")
+          print(f"backend_total={total}")
+          print(f"fastapi_ver={fastapi.__version__}")
+          PY
+
+  shell-ci:
+    name: Shell & Deployment Scripts Health (ShellCheck)
+    runs-on: ubuntu-latest
+    outputs:
+      shell_ok: ${{ steps.shellcheck.outcome == 'success' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run ShellCheck on Bash scripts
+        id: shellcheck
+        run: shellcheck -S error install.sh backend/scripts/init_db.sh deploy/cutover_to_sql.sh deploy/setup-letsencrypt.sh
+
+  update-status-badges:
+    name: Update Dynamic README Badges & Repo Status
+    needs: [backend-ci, shell-ci]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Dynamically Update README Status Badges
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BE_RESULT: ${{ needs.backend-ci.result }}
+          SH_RESULT: ${{ needs.shell-ci.result }}
+          BE_COV: ${{ needs.backend-ci.outputs.backend_cov }}
+          BE_PASSED: ${{ needs.backend-ci.outputs.backend_passed }}
+          BE_TOTAL: ${{ needs.backend-ci.outputs.backend_total }}
+          RUFF_OK: ${{ needs.backend-ci.outputs.ruff_ok }}
+          SEC_OK: ${{ needs.backend-ci.outputs.security_ok }}
+          SHELL_OK: ${{ needs.shell-ci.outputs.shell_ok }}
+          FASTAPI_VER: ${{ needs.backend-ci.outputs.fastapi_ver }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          def cov_color(val_str):
+              try:
+                  v = float(val_str)
+              except Exception:
+                  return "lightgrey"
+              if v >= 90:
+                  return "brightgreen"
+              if v >= 80:
+                  return "green"
+              if v >= 70:
+                  return "yellow"
+              return "red"
+
+          be_cov = os.environ.get("BE_COV") or "0.0"
+          be_color = cov_color(be_cov)
+          passed = int(os.environ.get("BE_PASSED") or 0)
+          total = int(os.environ.get("BE_TOTAL") or 0)
+          all_jobs_ok = (
+              os.environ.get("BE_RESULT") == "success"
+              and os.environ.get("SH_RESULT") == "success"
+          )
+          tests_color = "brightgreen" if (total > 0 and passed == total and all_jobs_ok) else "critical"
+          tests_label = f"{passed}%2F{total}_Passing" if passed == total else f"{passed}%2F{total}_Passing_(Failed)"
+
+          health_ok = (
+              os.environ.get("RUFF_OK") == "true"
+              and os.environ.get("SHELL_OK") == "true"
+          )
+          health_color = "success" if health_ok else "critical"
+          sec_color = "success" if os.environ.get("SEC_OK") == "true" else "critical"
+
+          fastapi_ver = os.environ.get("FASTAPI_VER") or "0.135"
+          repo = os.environ.get("GITHUB_REPOSITORY") or "antonatosn/rasp-sms-backend"
+
+          block = f"""<!-- STATUS_BADGES_START -->
+          [![CI — Backend Quality, Security & Tests](https://github.com/{repo}/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/{repo}/actions/workflows/ci.yml)
+          [![Backend Coverage](https://img.shields.io/badge/Backend_Coverage-{be_cov}%25-{be_color}?logo=pytest&logoColor=white)](https://github.com/{repo}/actions/workflows/ci.yml)
+          [![Tests](https://img.shields.io/badge/Tests-{tests_label}-{tests_color})](https://github.com/{repo}/actions/workflows/ci.yml)
+          [![Code Health](https://img.shields.io/badge/Code_Health-Ruff_%7C_ShellCheck-{health_color}?logo=ruff&logoColor=D7FF64)](https://github.com/{repo}/actions/workflows/ci.yml)
+          [![Security Audit](https://img.shields.io/badge/Security-Bandit_SAST_%7C_pip--audit-{sec_color}?logo=github&logoColor=white)](https://github.com/{repo}/actions/workflows/ci.yml)
+          [![Dependabot](https://img.shields.io/badge/Dependabot-Active-025E8C?logo=dependabot&logoColor=white)](https://github.com/{repo}/security/dependabot)
+
+          ![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
+          ![FastAPI](https://img.shields.io/badge/FastAPI-{fastapi_ver}-009688?logo=fastapi&logoColor=white)
+          ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+          <!-- STATUS_BADGES_END -->"""
+          block = "\n".join(line.lstrip() for line in block.splitlines())
+
+          with open("README.md", "r", encoding="utf-8") as f:
+              readme = f.read()
+
+          new_readme = re.sub(
+              r"<!-- STATUS_BADGES_START -->.*?<!-- STATUS_BADGES_END -->",
+              block,
+              readme,
+              flags=re.DOTALL,
+          )
+          with open("README.md", "w", encoding="utf-8") as f:
+              f.write(new_readme)
+
+          ci_icon = "✅ CI Passing" if all_jobs_ok else "❌ CI Failing"
+          desc = f"{ci_icon} | {be_cov}% Backend Cov — Hardware-Free FastAPI + PostgreSQL Central SMS Gateway Server"
+          subprocess.run(
+              ["gh", "api", "-X", "PATCH", f"repos/{repo}", "-f", f"description={desc}"],
+              check=False,
+          )
+          PY
+
+          if ! git diff --quiet README.md; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add README.md
+            git commit -m "chore(ci): update dynamic status badges [skip ci]"
+            git push origin HEAD:main
+          fi

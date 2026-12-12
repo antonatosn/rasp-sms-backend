@@ -1,0 +1,10 @@
+[Unit]
+Description=Raspberry Pi SMS Gateway — Google Cloud DNS (A + AAAA) Updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=-/etc/sms-app/env
+ExecStart=/opt/sms-app/venv/bin/python /opt/sms-app/deploy/gcp-ddns-update.py

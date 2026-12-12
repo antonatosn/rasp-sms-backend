@@ -1,0 +1,114 @@
+"""Email forwarding worker for incoming SMS (replaces /usr/local/bin/sms.sh with DB-configurable settings)."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from email.message import EmailMessage
+import logging
+import smtplib
+from typing import Any
+
+from app.config import settings
+from app.db import get_conn
+from app.services.multipart import assemble_inbox_rows, parse_udh
+
+logger = logging.getLogger("sms.forward")
+
+
+def _send_smtp_sync(sender: str, recipients: list[str], subject: str, body: str) -> None:
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    msg.set_content(body, subtype="plain", charset="utf-8")
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
+        server.send_message(msg, from_addr=sender, to_addrs=recipients)
+
+
+async def send_test_forward_email(phone_id: str, sender: str, recipients: list[str]) -> None:
+    if not recipients:
+        raise ValueError("No recipient email addresses configured for this SIM")
+    subject = f"[Test] SMS forwarding check for {phone_id}"
+    body = f"This is a test email from the Raspberry Pi SMS Web App for SIM {phone_id}."
+    await asyncio.to_thread(_send_smtp_sync, sender, recipients, subject, body)
+
+
+async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> int:
+    """
+    Find all unforwarded live inbox messages, assemble multi-part messages,
+    and send email notifications based on each SIM's `forward_enabled` & `forward_emails`.
+    """
+    forwarded_count = 0
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT
+                    i."ID",
+                    i."ReceivingDateTime",
+                    i."SenderNumber",
+                    i."UDH",
+                    i."TextDecoded",
+                    i."RecipientID",
+                    m.read_at,
+                    m.forwarded_at,
+                    m.imported_from_spool,
+                    m.created_at
+                FROM inbox i
+                JOIN inbox_meta m ON m.inbox_id = i."ID"
+                WHERE m.forwarded_at IS NULL
+                  AND m.imported_from_spool = false
+                ORDER BY i."ReceivingDateTime" ASC, i."ID" ASC
+                """
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                return 0
+
+            await cur.execute(
+                "SELECT phone_id, forward_enabled, forward_emails, forward_sender FROM sim"
+            )
+            sim_map = {r["phone_id"]: r for r in await cur.fetchall()}
+
+            assembled = assemble_inbox_rows(rows)
+            now_utc = datetime.now(timezone.utc)
+
+            for msg in assembled:
+                # If a multi-part message hasn't received all parts yet, wait briefly before forwarding
+                if msg.parts_received < msg.parts_total:
+                    part_rows = [r for r in rows if r["ID"] in msg.part_ids]
+                    newest_created = max((r["created_at"] for r in part_rows), default=now_utc)
+                    if (now_utc - newest_created).total_seconds() < wait_for_multipart_seconds:
+                        continue
+
+                sim_cfg = sim_map.get(msg.phone_id)
+                if not sim_cfg or not sim_cfg["forward_enabled"] or not sim_cfg["forward_emails"]:
+                    await cur.execute(
+                        "UPDATE inbox_meta SET forwarded_at = now(), forward_error = NULL WHERE inbox_id = ANY(%s)",
+                        (msg.part_ids,),
+                    )
+                    await conn.commit()
+                    continue
+
+                recipients = [e.strip() for e in sim_cfg["forward_emails"] if e and e.strip()]
+                sender_addr = sim_cfg.get("forward_sender") or "SMS <noreply@example.com>"
+                subject = f"SMS from {msg.sender_number} to {msg.phone_id}"
+
+                try:
+                    await asyncio.to_thread(_send_smtp_sync, sender_addr, recipients, subject, msg.text)
+                    await cur.execute(
+                        "UPDATE inbox_meta SET forwarded_at = now(), forward_error = NULL WHERE inbox_id = ANY(%s)",
+                        (msg.part_ids,),
+                    )
+                    await conn.commit()
+                    forwarded_count += 1
+                    logger.info("Forwarded SMS %s for SIM %s to %s", msg.part_ids, msg.phone_id, recipients)
+                except Exception as exc:
+                    logger.error("Failed forwarding SMS %s for SIM %s: %s", msg.part_ids, msg.phone_id, exc)
+                    await cur.execute(
+                        "UPDATE inbox_meta SET forward_error = %s WHERE inbox_id = ANY(%s)",
+                        (str(exc), msg.part_ids),
+                    )
+                    await conn.commit()
+
+    return forwarded_count

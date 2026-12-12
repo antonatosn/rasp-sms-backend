@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Google Cloud DNS (A + AAAA) Updater every 2 minutes
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+Unit=sms-ddns.service
+
+[Install]
+WantedBy=timers.target

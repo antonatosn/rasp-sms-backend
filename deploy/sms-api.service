@@ -1,0 +1,19 @@
+[Unit]
+Description=RaspSMS Multi-SIM SMS Gateway Web API (FastAPI, Hardware-Free)
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=smsapp
+Group=smsapp
+WorkingDirectory=/opt/sms-app
+EnvironmentFile=/etc/sms-app/env
+Environment=PYTHONPATH=/opt/sms-app
+ExecStart=/opt/sms-app/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --timeout-graceful-shutdown 2
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

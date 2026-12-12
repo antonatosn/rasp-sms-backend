@@ -1,0 +1,350 @@
+import asyncio
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+
+from app.auth import CurrentUser, get_current_user, require_admin
+from app.db import get_conn
+from app.services.agent_manager import parse_agent_uri
+from app.services.forward_service import send_test_forward_email
+from app.services.modem_manager import modem_manager
+from app.services.system_manager import get_sim_service_status
+
+router = APIRouter(prefix="/api/sims", tags=["sims"])
+
+
+class SimUpdateRequest(BaseModel):
+    label: str | None = None
+    color: str | None = None
+    imsi: str | None = None
+    device_path: str | None = None
+    active: bool | None = None
+    forward_enabled: bool | None = None
+    forward_emails: list[str] | None = None
+    forward_sender: str | None = None
+
+
+class UssdRequest(BaseModel):
+    code: str
+
+
+class AtCommandRequest(BaseModel):
+    command: str
+
+
+@router.get("")
+async def list_sims(user: CurrentUser = Depends(get_current_user)):
+    if not user.allowed_sims and not user.is_admin:
+        return []
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT
+                    s.phone_id,
+                    s.label,
+                    s.color,
+                    s.imsi,
+                    s.device_path,
+                    s.active,
+                    s.forward_enabled,
+                    s.forward_emails,
+                    s.forward_sender,
+                    p."IMEI" AS imei,
+                    p."NetName" AS net_name,
+                    p."NetCode" AS net_code,
+                    p."Signal" AS signal,
+                    p."Battery" AS battery,
+                    p."UpdatedInDB" AS last_seen,
+                    p."TimeOut" AS timeout_at,
+                    (p."TimeOut" IS NOT NULL AND p."TimeOut" >= LOCALTIMESTAMP(0) - INTERVAL '60 seconds') AS online,
+                    (
+                        SELECT count(*)
+                        FROM inbox_meta m
+                        JOIN inbox i ON i."ID" = m.inbox_id
+                        WHERE m.phone_id = s.phone_id
+                          AND m.read_at IS NULL
+                          AND m.deleted_in_ui = false
+                          AND (i."TextDecoded" <> '' OR i."UDH" = '')
+                    ) AS unread_count,
+                    (
+                        SELECT count(*)
+                        FROM inbox_meta m
+                        JOIN inbox i ON i."ID" = m.inbox_id
+                        WHERE m.phone_id = s.phone_id
+                          AND m.deleted_in_ui = false
+                          AND (i."TextDecoded" <> '' OR i."UDH" = '')
+                    ) AS inbox_count,
+                    (
+                        SELECT count(*)
+                        FROM outbound_message o
+                        WHERE o.phone_id = s.phone_id
+                          AND o.deleted_in_ui = false
+                    ) AS sent_count
+                FROM sim s
+                LEFT JOIN LATERAL (
+                    SELECT *
+                    FROM phones p
+                    WHERE p."ID" = s.phone_id
+                    ORDER BY p."UpdatedInDB" DESC
+                    LIMIT 1
+                ) p ON true
+                WHERE (%s OR s.phone_id = ANY(%s))
+                ORDER BY s.active DESC, s.phone_id ASC
+                """,
+                (user.is_admin, user.allowed_sims),
+            )
+            rows = await cur.fetchall()
+
+    svc_statuses = await asyncio.gather(
+        *(get_sim_service_status(r["phone_id"], r["device_path"]) for r in rows)
+    )
+    result = []
+    for r, svc in zip(rows, svc_statuses):
+        item = dict(r)
+        dev_path = str(item.get("device_path") or "").strip()
+        is_esp32 = bool(svc.get("is_esp32", dev_path.startswith("esp32://")))
+        is_agent = bool(svc.get("is_agent", parse_agent_uri(dev_path) is not None))
+        device_type = "esp32" if is_esp32 else ("agent" if is_agent else "none")
+        if device_type == "none":
+            is_online = False
+        else:
+            is_online = bool(item.get("active") and svc.get("device_present"))
+
+        item["online"] = is_online
+        item["device_type"] = device_type
+        item["device_present"] = svc["device_present"]
+        item["symlink_target"] = svc.get("symlink_target")
+        item["endpoint_label"] = svc.get("endpoint_label")
+        item["service_unit"] = svc["unit"]
+        item["service_enabled"] = svc["service_enabled"]
+        item["service_active"] = svc["service_active"]
+        item["service_substate"] = svc["service_substate"]
+        item["service_pid"] = svc["service_pid"]
+        item["service_started_at"] = svc["service_started_at"]
+
+        if is_online:
+            sig_pct = item.get("signal")
+            csq_val = svc.get("csq_rssi")
+            dbm_val = svc.get("signal_dbm")
+            if csq_val is None and isinstance(sig_pct, int) and sig_pct >= 0:
+                csq_val = max(0, min(31, round((sig_pct / 100.0) * 31)))
+            if dbm_val is None and csq_val is not None:
+                dbm_val = -113 + (2 * csq_val)
+            item["modem_state"] = svc.get("modem_state") or "Idle"
+            item["network_state"] = svc.get("network_state") or (
+                "Registered (Home)" if item.get("net_name") else "Searching..."
+            )
+            item["signal_dbm"] = dbm_val
+            item["csq_rssi"] = csq_val
+        else:
+            item["signal"] = None
+            item["signal_dbm"] = None
+            item["csq_rssi"] = None
+            if device_type == "none":
+                item["modem_state"] = "No Device Attached"
+                item["network_state"] = "No Device"
+            else:
+                item["modem_state"] = svc.get("modem_state") or (
+                    "ESP32 Disconnected" if is_esp32 else "Agent Disconnected"
+                )
+                item["network_state"] = "Offline"
+
+        item["sim_used"] = svc.get("sim_used", 0)
+        item["sim_size"] = svc.get("sim_size", 30)
+        item["is_esp32"] = is_esp32
+        item["esp32_node_id"] = svc.get("esp32_node_id")
+        item["is_agent"] = is_agent
+        item["agent_id"] = svc.get("agent_id")
+        item["modem_key"] = svc.get("modem_key")
+        item["tty_path"] = svc.get("tty_path")
+
+        if is_agent and svc.get("agent_id") and svc.get("modem_key"):
+            from app.services.agent_manager import agent_manager
+
+            rt = agent_manager.get_modem_runtime(str(svc["agent_id"]), str(svc["modem_key"]))
+            if rt is not None and is_online:
+                if rt.signal is not None:
+                    item["signal"] = rt.signal
+                if rt.signal_dbm is not None:
+                    item["signal_dbm"] = rt.signal_dbm
+                if rt.csq_rssi is not None:
+                    item["csq_rssi"] = rt.csq_rssi
+                if rt.net_name:
+                    item["net_name"] = rt.net_name
+                if rt.net_code:
+                    item["net_code"] = rt.net_code
+                if rt.imei:
+                    item["imei"] = rt.imei
+                item["sim_used"] = rt.sim_used
+                item["sim_size"] = rt.sim_size
+                item["network_state"] = rt.network_state
+
+        if is_esp32 and svc.get("esp32_node_id"):
+            from app.services.esp32_manager import esp32_manager
+
+            node_id = str(svc["esp32_node_id"])
+            if node_id in esp32_manager.sessions:
+                tel = esp32_manager.get_node_telemetry(node_id)
+                if tel.get("battery_pct") is not None:
+                    item["battery"] = tel["battery_pct"]
+                item["battery_mv"] = tel.get("battery_mv")
+                item["charging"] = bool(tel.get("charging"))
+                item["usb_power"] = tel.get("usb_power")
+                item["battery_full"] = bool(tel.get("battery_full"))
+                item["power_source"] = tel.get("power_source") or ""
+                item["pmu_chip"] = tel.get("pmu_chip") or ""
+                item["sim_vbat_mv"] = tel.get("sim_vbat_mv")
+        result.append(item)
+    return result
+
+
+@router.post("/{phone_id}/flush-sim")
+async def flush_sim_storage(phone_id: str, user: CurrentUser = Depends(get_current_user)):
+    if not user.can_access_sim(phone_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+    try:
+        res = await modem_manager.flush_sim_buffer(phone_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to flush SIM storage: {exc}") from exc
+    return {"ok": True, **res}
+
+
+@router.post("/{phone_id}/reinit")
+async def reinitialize_sim_modem(phone_id: str, user: CurrentUser = Depends(get_current_user)):
+    if not user.can_access_sim(phone_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+    try:
+        st = await modem_manager.reinitialize_modem(phone_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to re-initialize modem: {exc}") from exc
+    return {"ok": True, "status": st}
+
+
+@router.post("/{phone_id}/hard-reset")
+async def hard_reset_sim_modem(phone_id: str, user: CurrentUser = Depends(get_current_user)):
+    if not user.can_access_sim(phone_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+    try:
+        res = await modem_manager.hard_reset_modem(phone_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to hard-reset modem: {exc}") from exc
+    return {"ok": True, **res}
+
+
+@router.post("/{phone_id}/ussd")
+async def send_sim_ussd(
+    phone_id: str,
+    body: UssdRequest,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if not user.can_access_sim(phone_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+    try:
+        res = await modem_manager.send_ussd(phone_id, body.code)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"USSD command failed: {exc}") from exc
+    return res
+
+
+@router.post("/{phone_id}/at-command")
+async def send_sim_at_command(
+    phone_id: str,
+    body: AtCommandRequest,
+    _: CurrentUser = Depends(require_admin),
+):
+    try:
+        res = await modem_manager.send_at_command(phone_id, body.command)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"AT command failed: {exc}") from exc
+    return res
+
+
+@router.get("/{phone_id}/console-logs")
+async def get_sim_console_logs(
+    phone_id: str,
+    lines: int = 150,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if not user.can_access_sim(phone_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+    log_text = modem_manager.get_logs(phone_id=phone_id, lines=lines)
+    st = modem_manager.get_worker_status(phone_id)
+    return {
+        "phone_id": phone_id,
+        "unit": st["unit"],
+        "modem_state": st.get("modem_state", "Idle"),
+        "logs": log_text,
+    }
+
+
+@router.patch("/{phone_id}")
+async def update_sim(
+    phone_id: str,
+    body: SimUpdateRequest,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if not user.can_access_sim(phone_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+    if (body.active is not None or body.imsi is not None or body.device_path is not None) and not user.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admin can modify SIM hardware/active state")
+
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM sim WHERE phone_id = %s", (phone_id,))
+            existing = await cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="SIM not found")
+
+            if body.label is not None:
+                await cur.execute("UPDATE sim SET label = %s, updated_at = now() WHERE phone_id = %s", (body.label.strip(), phone_id))
+            if body.color is not None:
+                await cur.execute("UPDATE sim SET color = %s, updated_at = now() WHERE phone_id = %s", (body.color.strip(), phone_id))
+            if body.imsi is not None:
+                await cur.execute("UPDATE sim SET imsi = %s, updated_at = now() WHERE phone_id = %s", (body.imsi.strip(), phone_id))
+            if body.device_path is not None:
+                await cur.execute("UPDATE sim SET device_path = %s, updated_at = now() WHERE phone_id = %s", (body.device_path.strip(), phone_id))
+            if body.active is not None:
+                await cur.execute("UPDATE sim SET active = %s, updated_at = now() WHERE phone_id = %s", (body.active, phone_id))
+            if body.forward_enabled is not None:
+                await cur.execute(
+                    "UPDATE sim SET forward_enabled = %s, updated_at = now() WHERE phone_id = %s",
+                    (body.forward_enabled, phone_id),
+                )
+            if body.forward_emails is not None:
+                cleaned = [e.strip() for e in body.forward_emails if e and e.strip()]
+                await cur.execute(
+                    "UPDATE sim SET forward_emails = %s, updated_at = now() WHERE phone_id = %s",
+                    (cleaned, phone_id),
+                )
+            if body.forward_sender is not None:
+                await cur.execute(
+                    "UPDATE sim SET forward_sender = %s, updated_at = now() WHERE phone_id = %s",
+                    (body.forward_sender.strip(), phone_id),
+                )
+            await conn.commit()
+
+            await cur.execute("SELECT * FROM sim WHERE phone_id = %s", (phone_id,))
+            updated = await cur.fetchone()
+            if body.active is not None or body.imsi is not None or body.device_path is not None:
+                await modem_manager.reload_sim(phone_id)
+            return updated
+
+
+@router.post("/{phone_id}/forward/test")
+async def test_sim_forwarding(phone_id: str, user: CurrentUser = Depends(get_current_user)):
+    if not user.can_access_sim(phone_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT forward_sender, forward_emails FROM sim WHERE phone_id = %s",
+                (phone_id,),
+            )
+            row = await cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="SIM not found")
+    try:
+        await send_test_forward_email(phone_id, row["forward_sender"], row["forward_emails"] or [])
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to send test email: {exc}") from exc
+    return {"ok": True, "recipients": row["forward_emails"]}
