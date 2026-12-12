@@ -100,7 +100,9 @@ class SimModemWorker:
         line = f"{ts} [{self.unit_name}/{self.phone_id}] {msg}"
         self.logs.append(line)
         self.manager.all_logs.append(line)
-        logger.log(level, "[%s] %s", self.phone_id, msg)
+        safe_pid = str(self.phone_id).replace("\r", "").replace("\n", "")
+        safe_msg = str(msg).replace("\r", "").replace("\n", "")
+        logger.log(level, "[%s] %s", safe_pid, safe_msg)
         try:
             hub.broadcast(
                 {

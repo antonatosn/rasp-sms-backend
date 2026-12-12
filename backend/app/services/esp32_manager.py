@@ -164,7 +164,9 @@ GSM_NETWORK_NAMES: dict[str, str] = {
 
 
 def hash_api_key(raw_key: str) -> str:
-    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    return hashlib.pbkdf2_hmac(
+        "sha256", raw_key.encode("utf-8"), b"rasp-sms-esp32-key-v1", 100_000
+    ).hex()
 
 
 def generate_api_key() -> tuple[str, str, str]:

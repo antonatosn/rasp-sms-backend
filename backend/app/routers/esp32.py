@@ -433,7 +433,8 @@ async def api_esp32_websocket(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        logger.debug("ESP32 WebSocket closed for %s: %s", node_id, exc)
+        safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
+        logger.debug("ESP32 WebSocket closed for %s: %s", safe_id, exc)
     finally:
         if node_id:
             await esp32_manager.detach_websocket(node_id, ws)

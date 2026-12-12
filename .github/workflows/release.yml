@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to publish (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Verify, Package, Attest & Publish Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: smsapp
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: sms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://smsapp:testpassword@127.0.0.1:5432/sms
+      INITIAL_ADMIN_USER: admin
+      INITIAL_ADMIN_PASSWORD: admin1234
+      DISABLE_MODEM_WORKERS: "1"
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid semantic version tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Run release preflight checks
+        working-directory: backend
+        env:
+          PGPASSWORD: testpassword
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pytest-cov ruff bandit pip-audit
+          psql -h 127.0.0.1 -U smsapp -d sms -v ON_ERROR_STOP=1 -f sql/001_gammu.sql
+          psql -h 127.0.0.1 -U smsapp -d sms -v ON_ERROR_STOP=1 -f sql/002_app.sql
+          psql -h 127.0.0.1 -U smsapp -d sms -v ON_ERROR_STOP=1 -c "
+            INSERT INTO sim (phone_id, label, color, imsi, device_path, active, forward_enabled, forward_emails)
+            VALUES
+              ('1000000001', 'SIM 1 (1000000001)', '#10b981', '001010000000001', 'agent://rpi-ci/001010000000001', true, true, ARRAY['test@example.com']),
+              ('1000000002', 'SIM 2 (1000000002)', '#3b82f6', '001010000000002', 'agent://rpi-ci/001010000000002', true, true, ARRAY['test@example.com']),
+              ('1000000003', 'SIM 3 (1000000003)', '#8b5cf6', '001010000000003', 'agent://rpi-ci/001010000000003', true, true, ARRAY['test@example.com']),
+              ('1000000004', 'SIM 4 (1000000004)', '#64748b', '001010000000004', 'agent://rpi-ci/001010000000004', false, true, ARRAY['test@example.com'])
+            ON CONFLICT (phone_id) DO NOTHING;
+          "
+          ruff check app/ tests/ scripts/ --select=E9,F63,F7,F82
+          bandit -r app/ -lll -iii
+          pip-audit -r requirements.txt
+          PYTHONPATH=. pytest -q --cov=app --cov=scripts --cov-fail-under=85
+
+      - name: Package release archive
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist "stage/rasp-sms-backend_${TAG}"
+          cp -r backend/app backend/sql backend/scripts backend/requirements.txt "stage/rasp-sms-backend_${TAG}/"
+          mkdir -p "stage/rasp-sms-backend_${TAG}/deploy"
+          cp -r deploy/* "stage/rasp-sms-backend_${TAG}/deploy/"
+          cp install.sh LICENSE README.md SECURITY.md "stage/rasp-sms-backend_${TAG}/"
+          find "stage/rasp-sms-backend_${TAG}" -name "__pycache__" -type d -exec rm -rf {} +
+          tar -C stage -czf "dist/rasp-sms-backend_${TAG}.tar.gz" "rasp-sms-backend_${TAG}"
+
+      - name: Generate SPDX Software Bill of Materials (SBOM)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Finalize SBOM and SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mv dist/sbom.spdx.json "dist/rasp-sms-backend_${TAG}.spdx.json"
+          (cd dist && sha256sum rasp-sms-backend* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Generate SLSA Build Provenance Attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/rasp-sms-backend_*.tar.gz"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "RaspSMS Backend ${TAG}" \
+              --generate-notes \
+              --verify-tag
+          fi

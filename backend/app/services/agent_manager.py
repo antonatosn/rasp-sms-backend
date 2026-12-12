@@ -37,7 +37,9 @@ HTTP_ONLINE_WINDOW_SEC = 45.0
 
 
 def hash_secret(raw: str) -> str:
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return hashlib.pbkdf2_hmac(
+        "sha256", raw.encode("utf-8"), b"rasp-sms-agent-secret-v1", 100_000
+    ).hex()
 
 
 def generate_enroll_token() -> tuple[str, str, str]:
@@ -666,7 +668,8 @@ class AgentManager:
                     )
                     await conn.commit()
         except Exception as exc:
-            logger.debug("Failed marking agent_modem offline for %s: %s", agent_id, exc)
+            safe_id = str(agent_id or "").replace("\r", "").replace("\n", "")
+            logger.debug("Failed marking agent_modem offline for %s: %s", safe_id, exc)
 
         from app.services.modem_manager import modem_manager
 

@@ -336,7 +336,8 @@ async def api_agent_websocket(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        logger.debug("Agent WebSocket closed for %s: %s", agent_id, exc)
+        safe_id = str(agent_id or "").replace("\r", "").replace("\n", "")
+        logger.debug("Agent WebSocket closed for %s: %s", safe_id, exc)
     finally:
         if agent_id:
             await agent_manager.detach_websocket(agent_id, ws)
