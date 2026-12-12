@@ -817,14 +817,14 @@ def test_routers_auth_users_sims_messages_and_health():
             threads = client.get(f"/api/sims/{test_sim_id}/threads").json()
             assert len(threads) >= 3
 
-            timeline = client.get(f"/api/sims/{test_sim_id}/threads/%2B306900001111").json()
+            timeline = client.get(f"/api/sims/{test_sim_id}/threads/%2B447700001111").json()
             assert len(timeline) == 2
             in_msg = next(m for m in timeline if m["direction"] == "in")
             assert in_msg["text"] == "Multi part A - Multi part B"
             assert in_msg["parts_total"] == 2
 
             # Mark single thread read & mark all read
-            r_read_peer = client.post(f"/api/sims/{test_sim_id}/threads/%2B306900001111/read")
+            r_read_peer = client.post(f"/api/sims/{test_sim_id}/threads/%2B447700001111/read")
             assert r_read_peer.status_code == 200
             assert r_read_peer.json()["updated"] == 2
 
@@ -875,7 +875,7 @@ def test_routers_auth_users_sims_messages_and_health():
             assert r_bulk.json()["deleted_in"] == 1
             assert r_bulk.json()["deleted_out"] == 1
 
-            r_del_thread = client.delete(f"/api/sims/{test_sim_id}/threads/%2B306900001111")
+            r_del_thread = client.delete(f"/api/sims/{test_sim_id}/threads/%2B447700001111")
             assert r_del_thread.status_code == 200
             assert r_del_thread.json()["deleted_in"] == 2
             assert r_del_thread.json()["deleted_out"] == 1
