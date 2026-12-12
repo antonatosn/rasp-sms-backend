@@ -11,6 +11,7 @@ import json
 import os
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlparse
 
 os.environ.setdefault("DISABLE_MODEM_WORKERS", "1")
 
@@ -424,32 +425,33 @@ def test_email_smtp_delivery():
 def test_email_gmail_and_outlook_oauth_and_send():
     clear_oauth_token_cache()
     g_url = build_gmail_authorize_url("gid", "https://app.example/cb", "st123")
-    assert "accounts.google.com" in g_url and "state=st123" in g_url
+    assert urlparse(g_url).hostname == "accounts.google.com" and "state=st123" in g_url
 
     o_url = build_outlook_authorize_url("common", "oid", "https://app.example/cb", "st456")
-    assert "login.microsoftonline.com/common" in o_url and "state=st456" in o_url
+    assert urlparse(o_url).hostname == "login.microsoftonline.com" and "state=st456" in o_url
 
     calls: list[str] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        calls.append(url)
-        if "oauth2.googleapis.com/token" in url:
+        host = request.url.host
+        path = request.url.path
+        calls.append(host)
+        if host == "oauth2.googleapis.com" and path == "/token":
             body_txt = request.content.decode("utf-8")
             if "badcode" in body_txt:
                 return httpx.Response(400, text="invalid_grant")
             if "norefresh" in body_txt:
                 return httpx.Response(200, json={"access_token": "gtok"})
             return httpx.Response(200, json={"access_token": "gtok_1", "refresh_token": "gref_1", "expires_in": 3600})
-        if "gmail.googleapis.com" in url:
+        if host == "gmail.googleapis.com":
             payload = json.loads(request.content)
             assert base64.urlsafe_b64decode(payload["raw"]).startswith(b"From:")
             return httpx.Response(200, json={"id": "msg_1"})
-        if "login.microsoftonline.com" in url:
+        if host == "login.microsoftonline.com":
             return httpx.Response(200, json={"access_token": "mtok_1", "refresh_token": "mref_1", "expires_in": 3600})
-        if "graph.microsoft.com/v1.0/users/" in url:
+        if host == "graph.microsoft.com" and path.startswith("/v1.0/users/"):
             return httpx.Response(202, text="")
-        if "graph.microsoft.com/v1.0/me/sendMail" in url:
+        if host == "graph.microsoft.com" and path == "/v1.0/me/sendMail":
             return httpx.Response(202, text="")
         return httpx.Response(404, text="not found")
 
@@ -477,7 +479,7 @@ def test_email_gmail_and_outlook_oauth_and_send():
                 body="Hello",
             )
             assert res1.ok is True
-            token_calls_before = sum(1 for u in calls if "oauth2.googleapis.com" in u)
+            token_calls_before = sum(1 for h in calls if h == "oauth2.googleapis.com")
             res2 = await send_email_gmail(
                 {"client_id": "gid", "from_addr": "me@gmail.com", "to": ["dest@example.com"]},
                 {"client_secret": "gsec", "refresh_token": "gref_1"},
@@ -486,7 +488,7 @@ def test_email_gmail_and_outlook_oauth_and_send():
                 body="Cached",
             )
             assert res2.ok is True
-            assert sum(1 for u in calls if "oauth2.googleapis.com" in u) == token_calls_before
+            assert sum(1 for h in calls if h == "oauth2.googleapis.com") == token_calls_before
 
             # Outlook code exchange + client_credentials + delegated
             otok = await exchange_outlook_code("common", "oid", "osec", "ocode", "https://app/cb")
@@ -539,13 +541,13 @@ def test_telegram_and_jira_delivery():
     def _handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         requests_seen.append((str(request.url), body, dict(request.headers)))
-        if "api.telegram.org" in str(request.url):
+        if request.url.host == "api.telegram.org":
             if body.get("chat_id") == "fail_ok_false":
                 return httpx.Response(200, json={"ok": False, "description": "Bad chat"})
             return httpx.Response(200, json={"ok": True, "result": {"message_id": 55}})
-        if "/rest/api/3/issue" in str(request.url):
+        if request.url.path == "/rest/api/3/issue":
             return httpx.Response(201, json={"key": "OPS-42"})
-        if "/rest/api/2/issue/OPS-42/comment" in str(request.url):
+        if request.url.path == "/rest/api/2/issue/OPS-42/comment":
             return httpx.Response(201, json={"id": "9001"})
         return httpx.Response(500, text="boom")
 
@@ -891,13 +893,14 @@ def test_notifications_router_endpoints():
         r_oa_bad = client.post("/api/notifications/channels/42/oauth/start")
         assert r_oa_bad.status_code == 400
 
-        # OAuth callback: error query, missing code, success, expired state
+        # OAuth callback: unsupported provider, error query, missing code, success, expired state
+        assert client.get("/api/notifications/oauth/unknown/callback?code=a&state=b").status_code == 400
         assert client.get("/api/notifications/oauth/gmail/callback?error=access_denied").status_code == 400
         assert client.get("/api/notifications/oauth/gmail/callback").status_code == 400
         r_cb_ok = client.get("/api/notifications/oauth/gmail/callback?code=abc&state=xyz")
         assert r_cb_ok.status_code == 200 and "raspsms_oauth_complete" in r_cb_ok.text
         r_cb_exp = client.get("/api/notifications/oauth/gmail/callback?code=abc&state=bad")
-        assert r_cb_exp.status_code == 400 and "Expired state" in r_cb_exp.text
+        assert r_cb_exp.status_code == 400 and "failed or expired" in r_cb_exp.text
 
         # Deliveries list, retry, purge
         assert client.get("/api/notifications/deliveries?status=sent").json()["total"] == 1
@@ -1053,9 +1056,9 @@ def test_service_crud_oauth_test_retry_and_deliveries(monkeypatch: pytest.Monkey
             ),
         ):
             s_g = await svc.start_oauth_flow(10, 1, "https://app/cb")
-            assert s_g["provider"] == "gmail" and "accounts.google.com" in s_g["authorize_url"]
+            assert s_g["provider"] == "gmail" and urlparse(s_g["authorize_url"]).hostname == "accounts.google.com"
             s_o = await svc.start_oauth_flow(11, 1, "https://app/cb")
-            assert s_o["provider"] == "outlook" and "login.microsoftonline.com" in s_o["authorize_url"]
+            assert s_o["provider"] == "outlook" and urlparse(s_o["authorize_url"]).hostname == "login.microsoftonline.com"
 
             c_g = await svc.complete_oauth_callback("gmail", "rawst1", "code1")
             assert c_g["ok"] is True and c_g["channel_id"] == 10

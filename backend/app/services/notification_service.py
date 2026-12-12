@@ -140,7 +140,7 @@ def validate_channel_payload(
 class NotificationService:
     def __init__(self) -> None:
         self._retry_task: asyncio.Task[None] | None = None
-        self._stop_event = asyncio.Event()
+        self._stop_event: asyncio.Event | None = None
         self._inflight: set[asyncio.Task[Any]] = set()
 
     async def ensure_notification_tables(self) -> None:
@@ -221,12 +221,13 @@ class NotificationService:
                 await conn.commit()
 
     async def start(self) -> None:
-        self._stop_event.clear()
+        self._stop_event = asyncio.Event()
         if self._retry_task is None or self._retry_task.done():
             self._retry_task = asyncio.create_task(self._retry_loop())
 
     async def stop(self) -> None:
-        self._stop_event.set()
+        if self._stop_event is not None:
+            self._stop_event.set()
         if self._retry_task:
             self._retry_task.cancel()
             try:
@@ -247,8 +248,9 @@ class NotificationService:
         return task
 
     async def _retry_loop(self) -> None:
+        stop_ev = self._stop_event or asyncio.Event()
         prune_ticks = 0
-        while not self._stop_event.is_set():
+        while not stop_ev.is_set():
             try:
                 await self.process_due_retries()
                 prune_ticks += 1
@@ -260,7 +262,7 @@ class NotificationService:
             except Exception as exc:
                 logger.warning("Notification retry worker error: %s", sanitize_log_value(exc))
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=RETRY_POLL_INTERVAL_SECONDS)
+                await asyncio.wait_for(stop_ev.wait(), timeout=RETRY_POLL_INTERVAL_SECONDS)
             except asyncio.TimeoutError:
                 pass
 

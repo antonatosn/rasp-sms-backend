@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -17,9 +18,11 @@ from app.services.notification_crypto import (
     SECRET_FIELD_KEYS,
     TEMPLATE_VARIABLES,
     WEBHOOK_PRESETS,
+    sanitize_log_value,
 )
 from app.services.notification_service import notification_service
 
+logger = logging.getLogger("sms.notifications.router")
 router = APIRouter(prefix="/api/notifications", tags=["notifications"])
 
 
@@ -257,30 +260,57 @@ async def oauth_callback(
     error: str | None = Query(default=None),
     error_description: str | None = Query(default=None),
 ):
-    if error:
-        desc = error_description or error
+    safe_provider = "gmail" if provider == "gmail" else ("outlook" if provider == "outlook" else "unknown")
+    if safe_provider == "unknown":
         return HTMLResponse(
-            content=_render_oauth_result_html(False, f"Authorization denied by provider: {desc}", provider=provider),
+            content=_render_oauth_result_html(False, "Unsupported OAuth2 provider.", provider="unknown"),
+            status_code=400,
+        )
+    if error:
+        logger.warning(
+            "OAuth2 callback denied for %s: %s",
+            safe_provider,
+            sanitize_log_value(error_description or error),
+        )
+        return HTMLResponse(
+            content=_render_oauth_result_html(
+                False,
+                "Authorization was denied by the OAuth2 provider.",
+                provider=safe_provider,
+            ),
             status_code=400,
         )
     if not code or not state:
         return HTMLResponse(
-            content=_render_oauth_result_html(False, "Missing authorization code or state parameter.", provider=provider),
+            content=_render_oauth_result_html(
+                False,
+                "Missing authorization code or state parameter.",
+                provider=safe_provider,
+            ),
             status_code=400,
         )
     try:
-        res = await notification_service.complete_oauth_callback(provider, state, code)
+        res = await notification_service.complete_oauth_callback(safe_provider, state, code)
     except ValueError as exc:
+        logger.warning(
+            "OAuth2 callback failed for %s: %s",
+            safe_provider,
+            sanitize_log_value(exc),
+        )
         return HTMLResponse(
-            content=_render_oauth_result_html(False, str(exc), provider=provider),
+            content=_render_oauth_result_html(
+                False,
+                "OAuth2 authorization failed or expired. Please try connecting again.",
+                provider=safe_provider,
+            ),
             status_code=400,
         )
     return HTMLResponse(
         content=_render_oauth_result_html(
             True,
-            f"OAuth2 authorization succeeded for channel '{res['channel_name']}'. You may close this window.",
-            channel_id=res["channel_id"],
-            provider=provider,
+            "OAuth2 authorization succeeded. You may close this window.",
+            channel_id=int(res["channel_id"]),
+            provider=safe_provider,
         ),
         status_code=200,
     )
