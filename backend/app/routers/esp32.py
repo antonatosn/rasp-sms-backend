@@ -234,6 +234,8 @@ async def api_send_esp32_command(
         "poll_sms",
         "sync_ntp",
         "pulse_pwkey",
+        "locate_blink",
+        "identify",
     }
     cmd_type = body.type.strip().lower()
     if cmd_type not in allowed_types:
@@ -253,6 +255,8 @@ async def api_send_esp32_command(
         "poll_sms",
         "sync_ntp",
         "pulse_pwkey",
+        "locate_blink",
+        "identify",
     }
     try:
         res = await esp32_manager.dispatch_command(

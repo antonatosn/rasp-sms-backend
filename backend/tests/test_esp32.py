@@ -413,6 +413,8 @@ def test_esp32_ws_commands_and_events():
                         "sim_used": 2,
                         "sim_size": 30,
                         "modem_state": "Idle",
+                        "locating": True,
+                        "locate_remaining_sec": 18,
                     },
                 )
                 assert tel_ack["ok"] is True
@@ -424,6 +426,8 @@ def test_esp32_ws_commands_and_events():
                 assert sess.battery_ma == 320
                 assert sess.sim_vbat_mv == 4120
                 assert sess.power_source == "USB (Charging)"
+                assert sess.locating is True
+                assert sess.locate_remaining_sec == 18
                 worker._update_telemetry_db.assert_awaited()
 
             # IP5306 UPS battery failover telemetry (battery_mv=0 -> None, battery_pct/charging still preserved!)

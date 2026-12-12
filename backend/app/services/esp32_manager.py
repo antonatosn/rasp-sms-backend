@@ -245,6 +245,8 @@ class Esp32Session:
     hard_resets: int = 0
     cell_resets: int = 0
     last_wdt_event: str = ""
+    locating: bool = False
+    locate_remaining_sec: int = 0
     pending_commands: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=100))
     pending_futures: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
 
@@ -520,6 +522,8 @@ class Esp32Manager:
                     "hard_resets": sess.hard_resets if sess else 0,
                     "cell_resets": sess.cell_resets if sess else 0,
                     "last_wdt_event": sess.last_wdt_event if sess else "",
+                    "locating": sess.locating if (online and sess) else False,
+                    "locate_remaining_sec": sess.locate_remaining_sec if (online and sess) else 0,
                     "online": online,
                     "transport": transport,
                     "pending_commands": len(sess.pending_commands) if sess else 0,
@@ -2424,6 +2428,10 @@ class Esp32Manager:
             sess.cell_resets = int(data["cell_resets"])
         if data.get("last_wdt_event") is not None:
             sess.last_wdt_event = str(data["last_wdt_event"])[:120]
+        if data.get("locating") is not None:
+            sess.locating = bool(data["locating"])
+        if data.get("locate_remaining_sec") is not None:
+            sess.locate_remaining_sec = max(0, int(data["locate_remaining_sec"]))
 
         # Persist telemetry snapshot in `esp32_node` and resolve `phone_id`
         async with get_conn() as conn:
