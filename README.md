@@ -1,16 +1,16 @@
 # RaspSMS Backend Server (`rasp-sms-backend`)
 
 <!-- STATUS_BADGES_START -->
-[![CI — Backend Quality, Security & Tests](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
-[![Backend Coverage](https://img.shields.io/badge/Backend_Coverage-84.7%25-green?logo=pytest&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-33%2F33_Passing-brightgreen)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
-[![Code Health](https://img.shields.io/badge/Code_Health-Ruff_%7C_ShellCheck-success?logo=ruff&logoColor=D7FF64)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
-[![Security Audit](https://img.shields.io/badge/Security-Bandit_SAST_%7C_pip--audit-success?logo=github&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
-[![Dependabot](https://img.shields.io/badge/Dependabot-Active-025E8C?logo=dependabot&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/security/dependabot)
+[![Build & Test](https://img.shields.io/github/actions/workflow/status/antonatosn/rasp-sms-backend/ci.yml?branch=main&label=build%20%26%20test&logo=githubactions&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
+[![CodeQL](https://img.shields.io/github/actions/workflow/status/antonatosn/rasp-sms-backend/codeql.yml?branch=main&label=CodeQL&logo=github&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/codeql.yml)
+[![Security](https://img.shields.io/github/actions/workflow/status/antonatosn/rasp-sms-backend/security.yml?branch=main&label=security&logo=githubactions&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/security.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/antonatosn/rasp-sms-backend/badge)](https://scorecard.dev/viewer/?uri=github.com/antonatosn/rasp-sms-backend)
+[![Coverage](https://img.shields.io/badge/coverage-%3E85%25%20enforced-brightgreen?logo=pytest&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
 
 ![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.168.0-009688?logo=fastapi&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.168-009688?logo=fastapi&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+[![License: MIT](https://img.shields.io/github/license/antonatosn/rasp-sms-backend)](LICENSE)
 <!-- STATUS_BADGES_END -->
 
 Hardware-free **FastAPI + PostgreSQL** central server for the RaspSMS Multi-SIM SMS Gateway. Designed to run in the cloud or on a local server with **zero `libGammu`, `pyserial`, or `udev` dependencies**.
