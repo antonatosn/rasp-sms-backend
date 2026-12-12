@@ -58,6 +58,9 @@ ENV_DIR="/etc/sms-app"
 ENV_FILE="${ENV_DIR}/env"
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin1234}"
+if [[ -z "${ADMIN_PASSWORD}" ]]; then
+  ADMIN_PASSWORD="$(openssl rand -hex 12)"
+fi
 
 log_info "Starting RaspSMS Backend installation from ${REPO_ROOT}..."
 export DEBIAN_FRONTEND=noninteractive
@@ -143,7 +146,17 @@ sudo -u postgres psql -v ON_ERROR_STOP=1 -d sms -f "${REPO_ROOT}/backend/sql/002
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d sms <<'EOSQL'
 GRANT CONNECT ON DATABASE sms TO smsapp;
-GRANT USAGE ON SCHEMA public TO smsapp;
+GRANT CREATE, USAGE ON SCHEMA public TO smsapp;
+DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'sms_status_log' LOOP
+    EXECUTE format('ALTER TABLE public.%I OWNER TO smsapp', r.tablename);
+  END LOOP;
+  FOR r IN SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' AND sequencename <> 'sms_status_log_id_seq' LOOP
+    EXECUTE format('ALTER SEQUENCE public.%I OWNER TO smsapp', r.sequencename);
+  END LOOP;
+END $$;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO smsapp;
 GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO smsapp;
 REVOKE UPDATE, DELETE, TRUNCATE ON sms_status_log FROM smsapp;
