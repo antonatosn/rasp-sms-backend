@@ -129,10 +129,31 @@ jobs:
           (cd dist && sha256sum rasp-sms-backend* > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
+      - name: Install Cosign (keyless Sigstore signing)
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign release artifacts with Cosign (Sigstore OIDC)
+        run: |
+          set -euo pipefail
+          for f in dist/rasp-sms-backend_*.tar.gz dist/SHA256SUMS.txt; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
+
       - name: Generate SLSA Build Provenance Attestation
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/rasp-sms-backend_*.tar.gz"
+
+      - name: Export SLSA provenance bundle for release assets
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$BUNDLE_PATH" && -f "$BUNDLE_PATH" ]]; then
+            jq -c . "$BUNDLE_PATH" > "dist/rasp-sms-backend_${TAG}.intoto.jsonl"
+          fi
 
       - name: Publish GitHub Release
         env:
@@ -140,11 +161,7 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* \
-              --title "RaspSMS Backend ${TAG}" \
-              --generate-notes \
-              --verify-tag
-          fi
+          gh release create "$TAG" dist/* \
+            --title "RaspSMS Backend ${TAG}" \
+            --generate-notes \
+            --verify-tag
