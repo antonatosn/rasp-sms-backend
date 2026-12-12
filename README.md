@@ -37,11 +37,14 @@ flowchart LR
         Nginx["Nginx Reverse Proxy (TLS)"]
         API["FastAPI Control Plane (REST / WebSocket / SSE)"]
         Dispatch["Unified Async Dispatcher (agent:// & esp32://)"]
+        Notify["Notification Engine (Webhooks, Email, Telegram, Jira)"]
         DB[("PostgreSQL 16 (SMS, SIMs, Agents, Audit Log)")]
         Nginx <--> API
         API <--> Dispatch
         API <--> DB
         Dispatch <--> DB
+        API --> Notify
+        Notify <--> DB
     end
 
     Web <-->|"HTTPS REST + SSE (/api/*)"| Nginx
@@ -56,7 +59,13 @@ flowchart LR
 - **Go Modem Agent Control Plane (`/api/agents/*`, `WS /api/agents/ws`)**: Enrollment token bootstrap (`agt_enroll_*` → per-agent `agt_*` API key), WebSocket + HTTP fallback sessions, automatic IMSI binding & cross-host SIM roaming (`agent://<agent_id>/<modem_key>`), and ACK-idempotent SMS ingestion.
 - **ESP32 T-Call Relay Control Plane (`/api/esp32/*`, `WS /api/esp32/ws`)**: Remote Wi-Fi SIM relays (`esp32://<node_id>`), 1-click `config.h` provisioning, NVS config management, hardware diagnostics, and OTA firmware updates.
 - **Unified Async Dispatcher (`modem_manager.py`)**: Dispatches outbound SMS, USSD, raw AT, SIM flush, re-init, and hard reset seamlessly across Go Agent modems and ESP32 relays.
-- **Compliance, Forwarding & Real-Time Streaming**: Append-only `sms_status_log` delivery audit trail, automated SMS-to-email forwarding, Web Push (VAPID) notifications, and Server-Sent Events (`/api/events`).
+- **Unified Notification & Webhook Engine (`/api/notifications/*`)**:
+  - **HTTP Webhooks**: Generic JSON, **Slack**, **Discord**, and **Microsoft Teams** presets, custom JSON payload templates, custom & encrypted secret headers, `X-RaspSMS-Signature-256` HMAC-SHA256 signing, and exponential-backoff retries.
+  - **Email**: **SMTP** (STARTTLS / SSL-TLS / Plain + Auth), **Gmail REST API** (OAuth2 browser connect flow or refresh token), and **Outlook / Microsoft 365 Graph API** (App-Only Client Credentials or Delegated OAuth2). Any configured email channel can be marked as the **Default Email Server** for per-SIM forwarding.
+  - **Telegram Bot**: Bot API `sendMessage` for chats, groups, channels, and forum topics (`message_thread_id`) with safe HTML/MarkdownV2 escaping.
+  - **Jira**: Jira Cloud (REST API v3 ADF) and Jira Server/Data Center (REST API v2, Basic or PAT) supporting both **Create Issue** and **Add Comment**.
+  - **Full Event & Filter Routing**: Subscribe per channel to `sms.received`, `sms.sent`, `sms.delivered`, `sms.failed`, `agent.online/offline`, `modem.online/offline`, and `esp32.online/offline`, with per-SIM, sender/number, and keyword (`/regex/` or substring) filters, Fernet-encrypted secrets at rest (`NOTIFICATION_ENCRYPTION_KEY`), and a full delivery audit log with manual/automatic retries.
+- **Compliance & Real-Time Streaming**: Append-only `sms_status_log` delivery audit trail, Web Push (VAPID) notifications, and Server-Sent Events (`/api/events`).
 
 ---
 
@@ -89,8 +98,8 @@ Next steps:
 │   │   ├── main.py                 # FastAPI entrypoint & lifespan hooks
 │   │   ├── auth.py                 # Argon2 password hashing, Session & API key auth
 │   │   ├── db.py                   # Async psycopg3 connection pool
-│   │   ├── routers/                # agents, esp32, messages, sims, system, auth, users, compliance, push, templates
-│   │   └── services/               # agent_manager, esp32_manager, modem_manager, multipart, forward_service, events
+│   │   ├── routers/                # agents, esp32, messages, notifications, sims, system, auth, users, push
+│   │   └── services/               # agent_manager, esp32_manager, modem_manager, notification_*, forward_service, events
 │   ├── sql/                        # PostgreSQL schema & indexes
 │   └── tests/                      # Pytest suite (CI enforces >85% coverage)
 ├── deploy/                         # systemd unit (sms-api.service), Nginx config & TLS/DDNS scripts

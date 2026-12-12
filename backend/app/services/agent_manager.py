@@ -28,6 +28,7 @@ from app.services.esp32_manager import (
 )
 from app.services.events import hub
 from app.services.multipart import is_gsm7, split_multipart
+from app.services.notification_service import notification_service
 
 logger = logging.getLogger("sms.agent_manager")
 
@@ -617,6 +618,7 @@ class AgentManager:
 
     async def attach_websocket(self, agent_id: str, ws: WebSocket) -> AgentSession:
         sess = self.get_or_create_session(agent_id)
+        was_online = sess.is_online()
         if sess.ws is not None and sess.ws is not ws:
             try:
                 await sess.ws.close(code=1001)
@@ -642,6 +644,11 @@ class AgentManager:
             hub.broadcast({"type": "agent_status", "agent_id": agent_id, "online": True, "transport": "ws"})
         except Exception:
             pass
+        if not was_online:
+            notification_service.fire_event(
+                "agent.online",
+                payload={"agent_id": agent_id, "transport": "ws", "status": "online"},
+            )
         return sess
 
     async def detach_websocket(self, agent_id: str, ws: WebSocket) -> None:
@@ -692,6 +699,15 @@ class AgentManager:
             hub.broadcast({"type": "agent_status", "agent_id": agent_id, "online": False, "transport": "offline"})
         except Exception:
             pass
+        notification_service.fire_event(
+            "agent.offline",
+            payload={
+                "agent_id": agent_id,
+                "transport": "offline",
+                "status": "offline",
+                "affected_sims": affected_phones,
+            },
+        )
 
     # ------------------------------------------------------------------
     # Command Dispatch & SMS / SIM Operations
@@ -967,6 +983,8 @@ class AgentManager:
         now_iso = datetime.now(timezone.utc).isoformat()
         seen_keys: set[str] = set()
         reloaded_phones: set[str] = set()
+        newly_online_modems: list[tuple[str, str | None]] = []
+        newly_offline_modems: list[tuple[str, str | None]] = []
 
         async with get_conn() as conn:
             async with conn.cursor() as cur:
@@ -982,6 +1000,7 @@ class AgentManager:
                     if m is None:
                         m = AgentModemRuntime(agent_id=sess.agent_id, modem_key=mk)
                         sess.modems[mk] = m
+                    was_modem_online = bool(m.online)
 
                     m.tty_path = str(raw.get("tty_path") or m.tty_path).strip()[:128]
                     m.usb_vid = str(raw.get("usb_vid") or m.usb_vid).strip()[:8]
@@ -1141,6 +1160,8 @@ class AgentManager:
                                     reloaded_phones.add(bound_pid)
 
                     m.phone_id = bound_pid
+                    if not was_modem_online:
+                        newly_online_modems.append((mk, bound_pid))
 
                 # If this was a full snapshot, mark any previously-seen modems not in seen_keys as offline
                 if full_snapshot:
@@ -1152,10 +1173,24 @@ class AgentManager:
                                 "UPDATE agent_modem SET online = false, modem_state = 'Unplugged' WHERE agent_id = %s AND modem_key = %s",
                                 (sess.agent_id, old_mk),
                             )
+                            newly_offline_modems.append((old_mk, old_m.phone_id))
                             if old_m.phone_id:
                                 reloaded_phones.add(old_m.phone_id)
 
                 await conn.commit()
+
+        for mk_on, pid_on in newly_online_modems:
+            notification_service.fire_event(
+                "modem.online",
+                phone_id=pid_on,
+                payload={"agent_id": sess.agent_id, "modem_key": mk_on, "status": "online"},
+            )
+        for mk_off, pid_off in newly_offline_modems:
+            notification_service.fire_event(
+                "modem.offline",
+                phone_id=pid_off,
+                payload={"agent_id": sess.agent_id, "modem_key": mk_off, "status": "offline", "reason": "unplugged"},
+            )
 
         for pid in reloaded_phones:
             await modem_manager.reload_sim(pid)
@@ -1240,6 +1275,16 @@ class AgentManager:
             )
         except Exception:
             pass
+        notification_service.fire_event(
+            "modem.offline",
+            phone_id=phone_id,
+            payload={
+                "agent_id": sess.agent_id,
+                "modem_key": modem_key,
+                "status": "offline",
+                "reason": reason,
+            },
+        )
 
     async def _lookup_modem_phone_id(self, agent_id: str, modem_key: str) -> str | None:
         async with get_conn() as conn:

@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     smtp_port: int = 25
     spool_base_dir: str = "/var/spool"
     agent_enrollment_token: str = ""
+    notification_encryption_key: str = ""
+    public_base_url: str = ""
 
 
 settings = Settings()

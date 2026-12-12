@@ -404,3 +404,75 @@ ALTER TABLE inbox_meta ADD COLUMN IF NOT EXISTS source_event_id varchar(64) NULL
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_meta_source_event_idx
     ON inbox_meta (source_event_id)
     WHERE source_event_id IS NOT NULL;
+
+-- Persistent encrypted secret keystore (fallback Fernet key if env key is unset)
+CREATE TABLE IF NOT EXISTS app_kv_secret (
+    key_name varchar(64) PRIMARY KEY,
+    key_value text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Unified Notification Channels (Webhook, Email SMTP/Gmail/Outlook, Telegram, Jira)
+CREATE TABLE IF NOT EXISTS notification_channel (
+    id serial PRIMARY KEY,
+    name varchar(120) NOT NULL,
+    channel_type varchar(32) NOT NULL CHECK (
+        channel_type IN ('webhook', 'email_smtp', 'email_gmail', 'email_outlook', 'telegram', 'jira')
+    ),
+    enabled boolean NOT NULL DEFAULT true,
+    is_default_email boolean NOT NULL DEFAULT false,
+    events text[] NOT NULL DEFAULT ARRAY['sms.received']::text[],
+    sim_filter text[] NOT NULL DEFAULT '{}'::text[],
+    sender_filter varchar(256) NOT NULL DEFAULT '',
+    keyword_filter varchar(256) NOT NULL DEFAULT '',
+    config jsonb NOT NULL DEFAULT '{}'::jsonb,
+    secret_config_enc text NOT NULL DEFAULT '',
+    last_status varchar(32) NOT NULL DEFAULT '',
+    last_error text NULL,
+    last_sent_at timestamptz NULL,
+    created_by integer NULL REFERENCES app_user(id) ON DELETE SET NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS notification_channel_enabled_idx
+    ON notification_channel (enabled, channel_type);
+
+-- Notification Delivery Audit Log & Retry Queue
+CREATE TABLE IF NOT EXISTS notification_delivery (
+    id bigserial PRIMARY KEY,
+    channel_id integer NOT NULL REFERENCES notification_channel(id) ON DELETE CASCADE,
+    event_type varchar(64) NOT NULL,
+    phone_id varchar(32) NULL,
+    status varchar(24) NOT NULL DEFAULT 'pending' CHECK (
+        status IN ('pending', 'retrying', 'sent', 'failed')
+    ),
+    attempts integer NOT NULL DEFAULT 0,
+    max_attempts integer NOT NULL DEFAULT 3,
+    http_status integer NULL,
+    error_message text NULL,
+    response_snippet text NULL,
+    event_payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    next_retry_at timestamptz NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    sent_at timestamptz NULL
+);
+CREATE INDEX IF NOT EXISTS notification_delivery_channel_idx
+    ON notification_delivery (channel_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS notification_delivery_retry_idx
+    ON notification_delivery (status, next_retry_at)
+    WHERE status IN ('pending', 'retrying');
+CREATE INDEX IF NOT EXISTS notification_delivery_created_idx
+    ON notification_delivery (created_at DESC);
+
+-- Short-lived single-use OAuth2 CSRF state tokens for Gmail & Outlook connect flows
+CREATE TABLE IF NOT EXISTS notification_oauth_state (
+    state_token char(64) PRIMARY KEY,
+    provider varchar(32) NOT NULL CHECK (provider IN ('gmail', 'outlook')),
+    channel_id integer NOT NULL REFERENCES notification_channel(id) ON DELETE CASCADE,
+    user_id integer NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+    redirect_uri text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notification_oauth_state_exp_idx
+    ON notification_oauth_state (expires_at);

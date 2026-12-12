@@ -16,6 +16,7 @@ from fastapi import WebSocket
 
 from app.db import get_conn
 from app.services.events import hub
+from app.services.notification_service import notification_service
 from app.services.multipart import is_gsm7, split_multipart
 
 logger = logging.getLogger("sms.esp32_manager")
@@ -2004,6 +2005,7 @@ class Esp32Manager:
 
     async def attach_websocket(self, node_id: str, phone_id: str | None, ws: WebSocket) -> Esp32Session:
         sess = self.get_or_create_session(node_id, phone_id)
+        was_online = sess.is_online()
         if sess.ws is not None and sess.ws is not ws:
             try:
                 await sess.ws.close(code=1001)
@@ -2025,6 +2027,12 @@ class Esp32Manager:
             except Exception:
                 sess.pending_commands.appendleft(cmd)
                 break
+        if not was_online:
+            notification_service.fire_event(
+                "esp32.online",
+                phone_id=sess.phone_id,
+                payload={"node_id": node_id, "transport": "ws", "status": "online"},
+            )
         return sess
 
     async def detach_websocket(self, node_id: str, ws: WebSocket) -> None:
@@ -2054,6 +2062,12 @@ class Esp32Manager:
                 )
             except Exception:
                 pass
+            if not sess.is_online():
+                notification_service.fire_event(
+                    "esp32.offline",
+                    phone_id=sess.phone_id,
+                    payload={"node_id": node_id, "transport": "offline", "status": "offline"},
+                )
 
     def _wake_bound_worker(self, phone_id: str | None, log_line: str | None = None) -> None:
         if not phone_id:

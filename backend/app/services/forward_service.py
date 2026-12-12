@@ -11,6 +11,7 @@ from typing import Any
 from app.config import settings
 from app.db import get_conn
 from app.services.multipart import assemble_inbox_rows, parse_udh
+from app.services.notification_service import notification_service
 
 logger = logging.getLogger("sms.forward")
 
@@ -25,12 +26,31 @@ def _send_smtp_sync(sender: str, recipients: list[str], subject: str, body: str)
         server.send_message(msg, from_addr=sender, to_addrs=recipients)
 
 
+async def _send_email_with_default_provider(
+    sender: str, recipients: list[str], subject: str, body: str
+) -> None:
+    """Use the configured default Email channel (SMTP/Gmail/Outlook) if any, else legacy local SMTP."""
+    handled = False
+    try:
+        handled = await notification_service.send_via_default_email(
+            sender=sender,
+            recipients=recipients,
+            subject=subject,
+            body=body,
+        )
+    except AssertionError:
+        # DB pool not initialized (e.g. isolated unit test) -> fall back to legacy SMTP
+        handled = False
+    if not handled:
+        await asyncio.to_thread(_send_smtp_sync, sender, recipients, subject, body)
+
+
 async def send_test_forward_email(phone_id: str, sender: str, recipients: list[str]) -> None:
     if not recipients:
         raise ValueError("No recipient email addresses configured for this SIM")
     subject = f"[Test] SMS forwarding check for {phone_id}"
     body = f"This is a test email from the Raspberry Pi SMS Web App for SIM {phone_id}."
-    await asyncio.to_thread(_send_smtp_sync, sender, recipients, subject, body)
+    await _send_email_with_default_provider(sender, recipients, subject, body)
 
 
 async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> int:
@@ -66,7 +86,7 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
                 return 0
 
             await cur.execute(
-                "SELECT phone_id, forward_enabled, forward_emails, forward_sender FROM sim"
+                "SELECT phone_id, label, forward_enabled, forward_emails, forward_sender FROM sim"
             )
             sim_map = {r["phone_id"]: r for r in await cur.fetchall()}
 
@@ -82,6 +102,26 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
                         continue
 
                 sim_cfg = sim_map.get(msg.phone_id)
+                sim_label = (sim_cfg.get("label") if sim_cfg else None) or msg.phone_id
+
+                # Dispatch unified notification channels (webhooks, SMTP/Gmail/Outlook, Telegram, Jira)
+                try:
+                    await notification_service.emit_event(
+                        "sms.received",
+                        phone_id=msg.phone_id,
+                        sim_label=sim_label,
+                        payload={
+                            "sender": msg.sender_number,
+                            "text": msg.text,
+                            "parts_total": msg.parts_total,
+                            "parts_received": msg.parts_received,
+                            "inbox_ids": msg.part_ids,
+                            "received_at": msg.received_at.isoformat() if msg.received_at else None,
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning("Notification dispatch error for SMS %s: %s", msg.part_ids, exc)
+
                 if not sim_cfg or not sim_cfg["forward_enabled"] or not sim_cfg["forward_emails"]:
                     await cur.execute(
                         "UPDATE inbox_meta SET forwarded_at = now(), forward_error = NULL WHERE inbox_id = ANY(%s)",
@@ -95,7 +135,7 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
                 subject = f"SMS from {msg.sender_number} to {msg.phone_id}"
 
                 try:
-                    await asyncio.to_thread(_send_smtp_sync, sender_addr, recipients, subject, msg.text)
+                    await _send_email_with_default_provider(sender_addr, recipients, subject, msg.text)
                     await cur.execute(
                         "UPDATE inbox_meta SET forwarded_at = now(), forward_error = NULL WHERE inbox_id = ANY(%s)",
                         (msg.part_ids,),

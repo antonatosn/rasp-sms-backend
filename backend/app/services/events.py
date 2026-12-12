@@ -11,6 +11,7 @@ import psycopg
 
 from app.config import settings
 from app.services.forward_service import process_pending_forwards
+from app.services.notification_service import notification_service
 from app.services.push_service import dispatch_push_for_inbox_event
 
 logger = logging.getLogger("sms.events")
@@ -88,6 +89,27 @@ class EventHub:
                                     await dispatch_push_for_inbox_event(payload)
                                 except Exception as exc:
                                     logger.warning("Web push dispatch error: %s", exc)
+                            elif payload.get("type") == "sent_status":
+                                st = str(payload.get("status") or "")
+                                if st == "DeliveryOK":
+                                    ev_name = "sms.delivered"
+                                elif st in ("DeliveryFailed", "SendingError", "Error"):
+                                    ev_name = "sms.failed"
+                                elif st in ("SendingOK", "SendingOKNoReport"):
+                                    ev_name = "sms.sent"
+                                else:
+                                    ev_name = ""
+                                if ev_name:
+                                    notification_service.fire_event(
+                                        ev_name,
+                                        phone_id=payload.get("phone_id"),
+                                        payload={
+                                            "gammu_id": payload.get("gammu_id"),
+                                            "destination": payload.get("destination") or "",
+                                            "status": st,
+                                            "delivery_dt": payload.get("delivery_dt"),
+                                        },
+                                    )
                         if had_inbox:
                             await asyncio.sleep(1.5)
                         await process_pending_forwards()
