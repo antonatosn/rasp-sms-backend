@@ -2,8 +2,8 @@
 
 <!-- STATUS_BADGES_START -->
 [![CI — Backend Quality, Security & Tests](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
-[![Backend Coverage](https://img.shields.io/badge/Backend_Coverage-79.6%25-yellow?logo=pytest&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-32%2F33_Passing_(Failed)-critical)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
+[![Backend Coverage](https://img.shields.io/badge/Backend_Coverage-84.7%25-green?logo=pytest&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-33%2F33_Passing-brightgreen)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
 [![Code Health](https://img.shields.io/badge/Code_Health-Ruff_%7C_ShellCheck-success?logo=ruff&logoColor=D7FF64)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
 [![Security Audit](https://img.shields.io/badge/Security-Bandit_SAST_%7C_pip--audit-success?logo=github&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
 [![Dependabot](https://img.shields.io/badge/Dependabot-Active-025E8C?logo=dependabot&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/security/dependabot)
