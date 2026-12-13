@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import time
@@ -367,7 +368,8 @@ async def api_esp32_heartbeat(request: Request):
 @router.post("/events")
 async def api_esp32_events(request: Request):
     try:
-        payload = await request.json()
+        raw_body = (await request.body()).decode("utf-8", errors="replace")
+        payload = json.loads(raw_body, strict=False)
         if not isinstance(payload, dict):
             raise ValueError("Payload must be a JSON object")
     except Exception:
@@ -379,7 +381,10 @@ async def api_esp32_events(request: Request):
         raise HTTPException(status_code=401, detail="Invalid ESP32 node_id or api_key")
 
     esp32_manager.get_or_create_session(node_id, auth_row.get("phone_id"))
-    return await esp32_manager.handle_node_event(node_id, payload)
+    res = await esp32_manager.handle_node_event(node_id, payload)
+    if payload.get("event_id") is not None and isinstance(res, dict):
+        return {**res, "event_id": payload["event_id"]}
+    return res
 
 
 @router.websocket("/ws")
@@ -397,7 +402,8 @@ async def api_esp32_websocket(ws: WebSocket):
     try:
         if not auth_row:
             # Expect the first frame to be {"type": "hello", "node_id": "...", "api_key": "..."}
-            first_msg = await ws.receive_json()
+            first_raw = await ws.receive_text()
+            first_msg = json.loads(first_raw, strict=False)
             if not isinstance(first_msg, dict):
                 await ws.close(code=4400)
                 return
@@ -423,22 +429,46 @@ async def api_esp32_websocket(ws: WebSocket):
             )
 
         while True:
-            msg = await ws.receive_json()
+            raw_text = await ws.receive_text()
+            try:
+                msg = json.loads(raw_text, strict=False)
+            except Exception as parse_exc:
+                safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
+                logger.warning(
+                    "ESP32 %s sent malformed JSON frame (len=%d): %s",
+                    safe_id,
+                    len(raw_text),
+                    parse_exc,
+                )
+                continue
             if not isinstance(msg, dict):
                 continue
             msg_type = str(msg.get("type") or "").strip().lower()
+            event_id = msg.get("event_id")
             if msg_type == "ping":
                 await ws.send_json({"type": "pong"})
                 continue
-            res = await esp32_manager.handle_node_event(node_id, msg)
+            try:
+                res = await esp32_manager.handle_node_event(node_id, msg)
+            except Exception as ev_exc:
+                safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
+                logger.warning("ESP32 %s event '%s' failed: %s", safe_id, msg_type, ev_exc)
+                ack_err: dict[str, Any] = {"type": "ack", "ok": False, "error": str(ev_exc)}
+                if event_id is not None:
+                    ack_err["event_id"] = event_id
+                await ws.send_json(ack_err)
+                continue
             if msg_type != "cmd_result" and isinstance(res, dict):
-                await ws.send_json({"type": "ack", **res})
+                ack_out: dict[str, Any] = {"type": "ack", **res}
+                if event_id is not None:
+                    ack_out["event_id"] = event_id
+                await ws.send_json(ack_out)
 
     except WebSocketDisconnect:
         pass
     except Exception as exc:
         safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
-        logger.debug("ESP32 WebSocket closed for %s: %s", safe_id, exc)
+        logger.warning("ESP32 WebSocket closed unexpectedly for %s: %s", safe_id, exc)
     finally:
         if node_id:
             await esp32_manager.detach_websocket(node_id, ws)

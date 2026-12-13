@@ -472,16 +472,17 @@ class SimModemWorker:
                             "ReceivingDateTime", "Text", "SenderNumber", "Coding",
                             "UDH", "SMSCNumber", "Class", "TextDecoded", "RecipientID", "Processed"
                         )
-                        VALUES (%s, '', %s, %s, '', %s, %s, %s, %s, false)
+                        VALUES (%s, '', %s, %s, %s, %s, %s, %s, %s, false)
                         RETURNING "ID"
                         """,
                         (
                             msg["dt"],
-                            msg["sender"],
+                            str(msg["sender"]).replace("\x00", ""),
                             msg["coding"],
-                            msg["smsc"],
+                            str(msg.get("udh") or "").strip().upper()[:40],
+                            str(msg.get("smsc") or "").replace("\x00", ""),
                             msg["class"],
-                            msg["text"],
+                            str(msg["text"]).replace("\x00", ""),
                             self.phone_id,
                         ),
                     )

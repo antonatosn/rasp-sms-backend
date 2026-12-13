@@ -17,7 +17,13 @@ from fastapi import WebSocket
 from app.db import get_conn
 from app.services.events import hub
 from app.services.notification_service import notification_service
-from app.services.multipart import is_gsm7, split_multipart
+from app.services.multipart import (
+    decode_deliver_pdu,
+    is_gsm7,
+    rescue_legacy_esp32_gsm7_text,
+    rescue_legacy_esp32_sender,
+    split_multipart,
+)
 
 logger = logging.getLogger("sms.esp32_manager")
 
@@ -2688,23 +2694,38 @@ class Esp32Manager:
         data: dict[str, Any],
         modem_manager: Any,
     ) -> None:
-        sender = str(data.get("sender") or "Unknown").strip()[:40]
-        text = str(data.get("text") or "")
-        self.notify_incoming_sms(sess.phone_id, sender, text)
-        smsc = str(data.get("smsc") or "")[:20]
-        coding_in = str(data.get("coding") or "")
-        if coding_in not in ("Default_No_Compression", "Unicode_No_Compression", "8bit"):
-            coding = "Default_No_Compression" if is_gsm7(text) else "Unicode_No_Compression"
+        raw_pdu = str(data.get("pdu") or "").strip()
+        decoded_pdu = decode_deliver_pdu(raw_pdu) if raw_pdu else None
+        if decoded_pdu:
+            sender = str(decoded_pdu["sender"] or "Unknown").strip()[:40]
+            text = str(decoded_pdu["text"] or "")
+            smsc = str(decoded_pdu["smsc"] or data.get("smsc") or "")[:20]
+            udh = str(decoded_pdu["udh"] or data.get("udh") or "").strip().upper()[:40]
+            coding = str(decoded_pdu["coding"] or "")
+            class_code = int(decoded_pdu.get("class_code", data.get("class_code", -1)))
         else:
-            coding = coding_in
+            raw_sender = str(data.get("sender") or "Unknown").strip()
+            sender = rescue_legacy_esp32_sender(raw_sender).replace("\x00", "")[:40] or "Unknown"
+            text = rescue_legacy_esp32_gsm7_text(str(data.get("text") or ""))
+            smsc = str(data.get("smsc") or "").replace("\x00", "")[:20]
+            udh = str(data.get("udh") or "").strip().upper()[:40]
+            coding_in = str(data.get("coding") or "")
+            if coding_in not in ("Default_No_Compression", "Unicode_No_Compression", "8bit"):
+                coding = "Default_No_Compression" if is_gsm7(text) else "Unicode_No_Compression"
+            else:
+                coding = coding_in
+            class_code = int(data.get("class_code", -1))
+
+        self.notify_incoming_sms(sess.phone_id, sender, text)
 
         msg_obj = {
             "sender": sender,
             "text": text,
             "dt": datetime.now(timezone.utc).replace(tzinfo=None),
             "coding": coding,
+            "udh": udh,
             "smsc": smsc,
-            "class": int(data.get("class_code", -1)),
+            "class": class_code,
             "locations": [],
             "parts_count": max(1, int(data.get("parts_count", 1))),
         }
@@ -2724,12 +2745,13 @@ class Esp32Manager:
                         "ReceivingDateTime", "Text", "SenderNumber", "Coding",
                         "UDH", "SMSCNumber", "Class", "TextDecoded", "RecipientID", "Processed"
                     )
-                    VALUES (%s, '', %s, %s, '', %s, %s, %s, %s, false)
+                    VALUES (%s, '', %s, %s, %s, %s, %s, %s, %s, false)
                     """,
                     (
                         msg_obj["dt"],
                         msg_obj["sender"],
                         msg_obj["coding"],
+                        msg_obj["udh"],
                         msg_obj["smsc"],
                         msg_obj["class"],
                         msg_obj["text"],

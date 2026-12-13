@@ -6,11 +6,30 @@ from datetime import datetime
 from typing import Any
 
 # Standard GSM 03.38 basic character set + extension table
-GSM7_BASIC = set(
-    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
-    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+GSM7_BASIC_TABLE = (
+    "@£$¥èéùìòÇ\nØø\rÅå"
+    "Δ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ"
+    " !\"#¤%&'()*+,-./"
+    "0123456789:;<=>?"
+    "¡ABCDEFGHIJKLMNO"
+    "PQRSTUVWXYZÄÖÑÜ§"
+    "¿abcdefghijklmno"
+    "pqrstuvwxyzäöñüà"
 )
-GSM7_EXT = set("^{}\\[~]|€\f")
+GSM7_EXT_MAP: dict[int, str] = {
+    0x0A: "\f",
+    0x14: "^",
+    0x28: "{",
+    0x29: "}",
+    0x2F: "\\",
+    0x3C: "[",
+    0x3D: "~",
+    0x3E: "]",
+    0x40: "|",
+    0x65: "€",
+}
+GSM7_BASIC = set(GSM7_BASIC_TABLE)
+GSM7_EXT = set(GSM7_EXT_MAP.values())
 
 # Mapping from extended Unicode characters (lowercase, accented, dialytika, uppercase) to GSM 03.38 7-bit capitals
 GSM7_TRANSLIT_TABLE = str.maketrans(
@@ -320,3 +339,235 @@ def assemble_inbox_rows(rows: list[dict[str, Any]], max_gap_seconds: int = 900) 
 
     output.sort(key=lambda m: (m.received_at, m.id))
     return output
+
+
+def decode_gsm7_septets(septets: list[int]) -> str:
+    """Decode a list of GSM 03.38 7-bit septets (including 0x1B extension sequences) into Unicode."""
+    out: list[str] = []
+    i = 0
+    n = len(septets)
+    while i < n:
+        s = septets[i] & 0x7F
+        if s == 0x1B and i + 1 < n:
+            ext = septets[i + 1] & 0x7F
+            out.append(GSM7_EXT_MAP.get(ext, GSM7_BASIC_TABLE[ext]))
+            i += 2
+        else:
+            out.append(GSM7_BASIC_TABLE[s] if s != 0x1B else "")
+            i += 1
+    return "".join(out)
+
+
+def _unpack_gsm7_bytes(raw: bytes, total_septets: int, skip_septets: int = 0) -> list[int]:
+    septets: list[int] = []
+    n_bytes = len(raw)
+    for s in range(skip_septets, total_septets):
+        bit_idx = s * 7
+        byte_idx = bit_idx // 8
+        shift = bit_idx % 8
+        if byte_idx >= n_bytes:
+            break
+        b0 = raw[byte_idx]
+        b1 = raw[byte_idx + 1] if (byte_idx + 1) < n_bytes else 0
+        septets.append(((b0 >> shift) | (b1 << (8 - shift))) & 0x7F)
+    return septets
+
+
+def _decode_bcd_address(raw: bytes, toa: int) -> str:
+    prefix = "+" if (toa & 0x70) == 0x10 else ""
+    digits: list[str] = []
+    for b in raw:
+        lo = b & 0x0F
+        hi = (b >> 4) & 0x0F
+        if lo < 10:
+            digits.append(str(lo))
+        elif lo != 0x0F:
+            digits.append(f"{lo:X}")
+        if hi < 10:
+            digits.append(str(hi))
+        elif hi != 0x0F:
+            digits.append(f"{hi:X}")
+    return prefix + "".join(digits)
+
+
+def decode_deliver_pdu(pdu_hex: str) -> dict[str, Any] | None:
+    """
+    Decode a 3GPP TS 23.040 SMS-DELIVER PDU hex string.
+    Returns dict with sender, smsc, text, udh, coding, class_code, or None if invalid.
+    """
+    h = (pdu_hex or "").strip().upper()
+    if len(h) < 20 or len(h) % 2 != 0:
+        return None
+    try:
+        raw = bytes.fromhex(h)
+    except ValueError:
+        return None
+
+    idx = 0
+    if idx >= len(raw):
+        return None
+    smsc_len = raw[idx]
+    idx += 1
+    if idx + smsc_len > len(raw):
+        return None
+    smsc = ""
+    if smsc_len >= 2:
+        smsc_toa = raw[idx]
+        smsc = _decode_bcd_address(raw[idx + 1 : idx + smsc_len], smsc_toa)
+    idx += smsc_len
+
+    if idx + 3 > len(raw):
+        return None
+    first_octet = raw[idx]
+    idx += 1
+    has_udhi = bool(first_octet & 0x40)
+
+    oa_digits = raw[idx]
+    idx += 1
+    oa_toa = raw[idx]
+    idx += 1
+    oa_bytes_len = (oa_digits + 1) // 2
+    if idx + oa_bytes_len > len(raw):
+        return None
+    oa_raw = raw[idx : idx + oa_bytes_len]
+    idx += oa_bytes_len
+
+    if (oa_toa & 0x70) == 0x50:
+        # Alphanumeric sender ID (GSM-7 packed inside oa_digits semi-octets = oa_digits*4 bits)
+        septet_count = (oa_digits * 4) // 7
+        septets = _unpack_gsm7_bytes(oa_raw, septet_count)
+        # Strip trailing 0x00 (@) padding septet if 7-bit boundary produced one
+        if septets and septets[-1] == 0x00 and (oa_digits * 4) % 7 == 0 and len(oa_raw) % 7 == 0:
+            septets.pop()
+        sender = decode_gsm7_septets(septets).strip()
+    else:
+        sender = _decode_bcd_address(oa_raw, oa_toa)
+
+    if idx + 10 > len(raw):
+        return None
+    idx += 1  # TP-PID
+    dcs = raw[idx]
+    idx += 1
+    idx += 7  # TP-SCTS
+    udl = raw[idx]
+    idx += 1
+
+    ud = raw[idx:]
+    udh_hex = ""
+    ud_skip_bytes = 0
+    if has_udhi and len(ud) >= 1:
+        udhl = ud[0]
+        if 1 + udhl <= len(ud):
+            ud_skip_bytes = 1 + udhl
+            udh_hex = ud[:ud_skip_bytes].hex().upper()
+
+    # Determine DCS coding & class (3GPP TS 23.038)
+    dcs_group = dcs & 0xF0
+    class_code = (dcs & 0x03) if ((dcs & 0x10) and dcs_group in (0x00, 0x10, 0x20, 0x30, 0xF0)) else -1
+    if dcs_group == 0xF0:
+        is_8bit = bool(dcs & 0x04)
+        is_ucs2 = False
+    else:
+        alphabet = dcs & 0x0C
+        is_ucs2 = alphabet == 0x08
+        is_8bit = alphabet == 0x04
+
+    if is_ucs2:
+        payload = ud[ud_skip_bytes : min(len(ud), udl)]
+        # Ensure even byte count for UTF-16-BE
+        if len(payload) % 2 == 1:
+            payload = payload[:-1]
+        text = payload.decode("utf-16-be", errors="replace").replace("\x00", "")
+        coding = "Unicode_No_Compression"
+    elif is_8bit:
+        payload = ud[ud_skip_bytes : min(len(ud), udl)]
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            text = payload.decode("latin-1", errors="replace")
+        text = text.replace("\x00", "")
+        coding = "8bit"
+    else:
+        skip_septets = ((ud_skip_bytes * 8) + 6) // 7 if ud_skip_bytes > 0 else 0
+        septets = _unpack_gsm7_bytes(ud, udl, skip_septets=skip_septets)
+        text = decode_gsm7_septets(septets).replace("\x00", "")
+        coding = "Default_No_Compression"
+
+    return {
+        "sender": sender or "Unknown",
+        "smsc": smsc,
+        "text": text,
+        "udh": udh_hex,
+        "coding": coding,
+        "class_code": class_code,
+    }
+
+
+def rescue_legacy_esp32_gsm7_text(text: str) -> str:
+    """
+    Rescue raw GSM 03.38 control bytes (0x01..0x1F) emitted by pre-2.7.1 ESP32 firmware
+    where GSM-7 septets (Greek Δ Φ Γ Λ Ω Π Ψ Σ Θ Ξ at 0x10..0x1A and 0x1B escapes like €)
+    were written verbatim as ASCII control characters.
+    """
+    if not text:
+        return ""
+    cleaned = text.replace("\x00", "")
+    # Only engage if raw GSM-7 control chars (excluding standard \t, \n, \r) are present
+    has_raw_gsm7_ctrl = any(
+        (0x01 <= ord(ch) <= 0x1F) and ch not in ("\t", "\n", "\r")
+        for ch in cleaned
+    )
+    if not has_raw_gsm7_ctrl:
+        return cleaned
+
+    out: list[str] = []
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        code = ord(ch)
+        if code == 0x1B and i + 1 < n:
+            nxt = ord(cleaned[i + 1])
+            if nxt in GSM7_EXT_MAP:
+                out.append(GSM7_EXT_MAP[nxt])
+                i += 2
+                continue
+            if nxt < 128:
+                out.append(GSM7_BASIC_TABLE[nxt])
+                i += 2
+                continue
+        if (0x01 <= code <= 0x1F) and ch not in ("\t", "\n", "\r"):
+            out.append(GSM7_BASIC_TABLE[code] if code != 0x1B else "")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def rescue_legacy_esp32_sender(sender: str) -> str:
+    """
+    Rescue alphanumeric sender IDs that pre-2.7.1 ESP32 firmware decoded via nibble-swapped BCD
+    (e.g. '6D4BD3C0' -> raw bytes D6 B4 3D 0C -> GSM-7 'Viva').
+    """
+    s = (sender or "").strip()
+    if len(s) < 4 or len(s) % 2 != 0:
+        return s
+    if not all(c in "0123456789ABCDEFabcdef" for c in s):
+        return s
+    # Must contain at least one hex letter A-F (never touch numeric shortcodes like '1252')
+    if not any(c in "ABCDEFabcdef" for c in s):
+        return s
+    try:
+        # Undo decodeBcdPhone's nibble swap
+        unswapped_hex = "".join(s[i + 1] + s[i] for i in range(0, len(s), 2))
+        raw = bytes.fromhex(unswapped_hex)
+    except ValueError:
+        return s
+    septet_count = (len(raw) * 8) // 7
+    septets = _unpack_gsm7_bytes(raw, septet_count)
+    if septets and septets[-1] == 0x00 and len(raw) % 7 == 0:
+        septets.pop()
+    decoded = decode_gsm7_septets(septets).strip()
+    if decoded and all((0x20 <= ord(c) <= 0x7E) or c in GSM7_BASIC for c in decoded):
+        return decoded
+    return s

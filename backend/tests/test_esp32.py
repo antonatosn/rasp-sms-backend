@@ -1459,3 +1459,126 @@ def test_esp32_sim_swap_rebinds_exclusively_without_duplicate_phone_id():
         assert sess2.phone_id is None
 
     asyncio.run(_run())
+
+
+def test_decode_deliver_pdu_alphanumeric_greek_gsm7_and_udh():
+    from app.services.multipart import (
+        decode_deliver_pdu,
+        rescue_legacy_esp32_gsm7_text,
+        rescue_legacy_esp32_sender,
+    )
+
+    # 1. Legacy 2.7.0 rescue: Viva nibble-swapped hex + raw GSM-7 Greek/EUR control bytes
+    assert rescue_legacy_esp32_sender("6D4BD3C0") == "Viva"
+    assert rescue_legacy_esp32_sender("1252") == "1252"
+    assert rescue_legacy_esp32_sender("+306934941181") == "+306934941181"
+    # 0x10=Δ, 0x15=Ω, 0x16=Π, 0x18=Σ, 0x1B 0x65=€
+    raw_legacy = "\x10\x15PO 10\x1be"
+    assert rescue_legacy_esp32_gsm7_text(raw_legacy) == "ΔΩPO 10€"
+
+    # 2. Full 3GPP SMS-DELIVER PDU: alphanumeric sender "Viva" (D6B43D0C), GSM-7 with UDH 0500032A0201 + "ΔΩPO 10€"
+    def pack_gsm7_with_udh(udh_bytes: bytes, septets: list[int]) -> tuple[int, bytes]:
+        fill_bits = (7 - ((len(udh_bytes) * 8) % 7)) % 7
+        skip_septets = (len(udh_bytes) * 8 + fill_bits) // 7
+        udl = skip_septets + len(septets)
+        bitstream = 0
+        bitpos = fill_bits
+        for s in septets:
+            bitstream |= (s & 0x7F) << bitpos
+            bitpos += 7
+        body_len = (bitpos + 7) // 8
+        body_bytes = bitstream.to_bytes(body_len, "little")
+        return udl, udh_bytes + body_bytes
+
+    udh = bytes.fromhex("0500032A0201")
+    # Δ(0x10) Ω(0x15) P O ' ' 1 0 ESC(0x1B) e(0x65)
+    septets = [0x10, 0x15, ord("P"), ord("O"), ord(" "), ord("1"), ord("0"), 0x1B, 0x65]
+    udl, ud = pack_gsm7_with_udh(udh, septets)
+    pdu = (
+        "00"  # SMSC len 0
+        "44"  # SMS-DELIVER (0x04) + UDHI (0x40)
+        "07"  # OA semi-octets (7 -> 4 bytes = 28 bits -> 4 septets "Viva")
+        "D0"  # Alphanumeric TOA
+        "D6B43D0C"  # "Viva"
+        "00"  # PID
+        "00"  # DCS GSM-7
+        "62213171030080"  # SCTS
+        f"{udl:02X}"
+        + ud.hex().upper()
+    )
+    decoded = decode_deliver_pdu(pdu)
+    assert decoded is not None
+    assert decoded["sender"] == "Viva"
+    assert decoded["text"] == "ΔΩPO 10€"
+    assert decoded["udh"] == "0500032A0201"
+    assert decoded["coding"] == "Default_No_Compression"
+
+    # 3. UCS-2 Greek + Emoji surrogate pair PDU
+    msg_ucs2 = "Καλημέρα 🚀".encode("utf-16-be")
+    pdu_ucs2 = (
+        "00"
+        "04"
+        "04"
+        "81"
+        "2125"  # 1252
+        "00"
+        "08"  # DCS UCS-2
+        "62213171030080"
+        f"{len(msg_ucs2):02X}"
+        + msg_ucs2.hex().upper()
+    )
+    dec_ucs2 = decode_deliver_pdu(pdu_ucs2)
+    assert dec_ucs2 is not None
+    assert dec_ucs2["sender"] == "1252"
+    assert dec_ucs2["text"] == "Καλημέρα 🚀"
+    assert dec_ucs2["coding"] == "Unicode_No_Compression"
+
+
+def test_esp32_ws_accepts_unescaped_gsm7_control_chars_without_disconnect():
+    app = FastAPI()
+    app.include_router(esp32_router_mod.router)
+    client = TestClient(app)
+
+    received_payloads: list[dict[str, Any]] = []
+
+    async def fake_handle_event(node_id: str, payload: dict[str, Any]):
+        received_payloads.append(payload)
+        return {"ok": True}
+
+    with (
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "authenticate_node",
+            new_callable=AsyncMock,
+            return_value={"node_id": "tcall-3", "phone_id": "6970815146"},
+        ),
+        patch.object(esp32_router_mod.esp32_manager, "attach_websocket", new_callable=AsyncMock),
+        patch.object(esp32_router_mod.esp32_manager, "detach_websocket", new_callable=AsyncMock),
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "handle_node_event",
+            new_callable=AsyncMock,
+            side_effect=fake_handle_event,
+        ),
+    ):
+        with client.websocket_connect("/api/esp32/ws?node_id=tcall-3&token=test_key") as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "hello_ack"
+
+            # Raw JSON with unescaped GSM-7 control chars (exact ArduinoJson 7 bug on 2.7.0-ipv6!)
+            raw_json = (
+                '{"type":"sms_received","event_id":"ev-42","sender":"6D4BD3C0",'
+                '"text":"\x10\x15PO 10\x1be"}'
+            )
+            ws.send_text(raw_json)
+            ack = ws.receive_json()
+            assert ack["type"] == "ack"
+            assert ack["ok"] is True
+            assert ack["event_id"] == "ev-42"
+
+            # Follow-up ping confirms socket stayed alive!
+            ws.send_text('{"type":"ping"}')
+            assert ws.receive_json() == {"type": "pong"}
+
+    assert len(received_payloads) == 1
+    assert received_payloads[0]["sender"] == "6D4BD3C0"
