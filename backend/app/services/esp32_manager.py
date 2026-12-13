@@ -482,9 +482,9 @@ class Esp32Manager:
                     "battery_ma": sess.battery_ma if sess else None,
                     "sim_vbat_mv": sess.sim_vbat_mv if sess else None,
                     "power_source": sess.power_source if sess else "",
-                    "imei": (sess.imei if sess and sess.imei else r["imei"]) or "",
-                    "imsi": (sess.imsi if sess and sess.imsi else r["imsi"]) or "",
-                    "iccid": (sess.iccid if sess and sess.iccid else r["iccid"]) or "",
+                    "imei": (sess.imei if (online and sess) else (sess.imei if sess and sess.imei else r["imei"])) or "",
+                    "imsi": (sess.imsi if (online and sess) else (sess.imsi if sess and sess.imsi else r["imsi"])) or "",
+                    "iccid": (sess.iccid if (online and sess) else (sess.iccid if sess and sess.iccid else r["iccid"])) or "",
                     "net_name": sess.net_name if (online and sess) else "",
                     "network_state": sess.network_state if (online and sess) else "Offline",
                     "signal": sess.signal if (online and sess) else None,
@@ -2307,75 +2307,137 @@ class Esp32Manager:
         if data.get("power_source") is not None:
             sess.power_source = str(data["power_source"]).strip()[:48]
         if data.get("imei"):
-            sess.imei = str(data["imei"]).strip()[:32]
-        if data.get("imsi"):
-            sess.imsi = str(data["imsi"]).strip()[:35]
-        if data.get("iccid"):
-            sess.iccid = str(data["iccid"]).strip()[:32]
-
-        if data.get("csq_rssi") is not None:
-            csq = int(data["csq_rssi"])
-            if 0 <= csq <= 31:
-                sess.csq_rssi = csq
-                sess.signal_dbm = -113 + (2 * csq)
-                sess.signal = round((csq / 31.0) * 100)
-            else:
+            new_imei = str(data["imei"]).strip()[:32]
+            if sess.imei and new_imei != sess.imei:
+                # Physical modem/board changed for this node_id — clear prior SIM/network state
+                sess.imsi = ""
+                sess.iccid = ""
+                sess.net_name = ""
+                sess.net_code = ""
                 sess.csq_rssi = None
                 sess.signal_dbm = None
                 sess.signal = 0
-        elif data.get("signal") is not None:
-            sess.signal = max(0, min(100, int(data["signal"])))
-            if data.get("signal_dbm") is not None:
-                sess.signal_dbm = int(data["signal_dbm"])
+                sess.sim_used = 0
+            sess.imei = new_imei
 
-        if data.get("net_code") is not None:
-            sess.net_code = str(data["net_code"]).strip()[:16]
-        if data.get("net_name") is not None:
-            sess.net_name = str(data["net_name"]).strip()[:64]
-        if not sess.net_name and sess.net_code in GSM_NETWORK_NAMES:
-            sess.net_name = GSM_NETWORK_NAMES[sess.net_code]
-        if not sess.net_name and sess.imsi and len(sess.imsi) >= 5:
-            mcc_mnc = sess.imsi[:5]
-            if mcc_mnc in GSM_NETWORK_NAMES:
-                sess.net_name = GSM_NETWORK_NAMES[mcc_mnc]
-                if not sess.net_code:
-                    sess.net_code = mcc_mnc
-
-        if data.get("network_state"):
-            sess.network_state = str(data["network_state"])[:64]
-        elif data.get("creg_stat") is not None:
-            creg_map = {
-                0: "Not Registered",
-                1: "Registered (Home)",
-                2: "Searching...",
-                3: "Registration Denied",
-                4: "Unknown",
-                5: "Roaming",
-            }
-            sess.network_state = creg_map.get(int(data["creg_stat"]), "Searching...")
-        elif data.get("creg") is not None:
-            creg_raw = str(data["creg"]).strip()
-            sess.creg = creg_raw[:32]
-            if data.get("cell_registered"):
-                sess.network_state = "Roaming" if creg_raw.endswith(",5") else "Registered (Home)"
-            elif creg_raw.endswith(",2"):
-                sess.network_state = "Searching..."
-            elif creg_raw.endswith(",3"):
-                sess.network_state = "Registration Denied"
-            else:
-                sess.network_state = "Not Registered"
-
-        if data.get("sim_used") is not None:
-            sess.sim_used = int(data["sim_used"])
-        if data.get("sim_size") is not None:
-            sess.sim_size = int(data["sim_size"]) or 30
-        if data.get("modem_state"):
-            sess.modem_state = str(data["modem_state"])[:64]
-        elif data.get("modem_ready") is not None:
+        if data.get("modem_ready") is not None:
             sess.modem_ready = bool(data["modem_ready"])
-            sess.modem_state = "Ready" if sess.modem_ready else "No UART"
         if data.get("cpin") is not None:
-            sess.cpin = str(data["cpin"])[:32]
+            sess.cpin = str(data["cpin"]).strip()[:32]
+
+        cpin_upper = sess.cpin.upper()
+        sim_missing_or_locked = bool(
+            cpin_upper
+            and cpin_upper != "READY"
+            and (
+                "NO_SIM" in cpin_upper
+                or "NOT INSERTED" in cpin_upper
+                or "ERROR" in cpin_upper
+                or "SIM PIN" in cpin_upper
+                or "SIM PUK" in cpin_upper
+                or "MODEM_NO_RESPONSE" in cpin_upper
+            )
+        )
+        modem_down = data.get("modem_ready") is not None and not sess.modem_ready
+
+        if "imsi" in data:
+            sess.imsi = str(data.get("imsi") or "").strip()[:35]
+        if "iccid" in data:
+            sess.iccid = str(data.get("iccid") or "").strip()[:32]
+
+        if sim_missing_or_locked or modem_down:
+            sess.imsi = ""
+            sess.iccid = ""
+            sess.net_name = ""
+            sess.net_code = ""
+            sess.csq_rssi = None
+            sess.signal_dbm = None
+            sess.signal = 0
+            sess.sim_used = 0
+            sess.sim_size = 0
+            if data.get("creg") is not None:
+                sess.creg = str(data["creg"]).strip()[:32]
+            if modem_down or "MODEM_NO_RESPONSE" in cpin_upper:
+                sess.modem_state = "No UART"
+                sess.network_state = "No Modem"
+            elif "SIM PIN" in cpin_upper or "SIM PUK" in cpin_upper:
+                sess.modem_state = sess.cpin
+                sess.network_state = sess.cpin
+            else:
+                sess.modem_state = "No SIM"
+                sess.network_state = "No SIM"
+        else:
+            if data.get("csq_rssi") is not None:
+                csq = int(data["csq_rssi"])
+                if 0 <= csq <= 31:
+                    sess.csq_rssi = csq
+                    sess.signal_dbm = -113 + (2 * csq)
+                    sess.signal = round((csq / 31.0) * 100)
+                else:
+                    sess.csq_rssi = None
+                    sess.signal_dbm = None
+                    sess.signal = 0
+            elif data.get("signal") is not None:
+                sess.signal = max(0, min(100, int(data["signal"])))
+                if data.get("signal_dbm") is not None:
+                    sess.signal_dbm = int(data["signal_dbm"])
+
+            if data.get("net_code") is not None:
+                sess.net_code = str(data["net_code"]).strip()[:16]
+            if data.get("net_name") is not None:
+                sess.net_name = str(data["net_name"]).strip()[:64]
+            if not sess.net_name and sess.net_code in GSM_NETWORK_NAMES:
+                sess.net_name = GSM_NETWORK_NAMES[sess.net_code]
+            if not sess.net_name and sess.imsi and len(sess.imsi) >= 5:
+                mcc_mnc = sess.imsi[:5]
+                if mcc_mnc in GSM_NETWORK_NAMES:
+                    sess.net_name = GSM_NETWORK_NAMES[mcc_mnc]
+                    if not sess.net_code:
+                        sess.net_code = mcc_mnc
+
+            if data.get("network_state"):
+                sess.network_state = str(data["network_state"])[:64]
+            elif data.get("creg_stat") is not None:
+                creg_map = {
+                    0: "Not Registered",
+                    1: "Registered (Home)",
+                    2: "Searching...",
+                    3: "Registration Denied",
+                    4: "Unknown",
+                    5: "Roaming",
+                }
+                sess.network_state = creg_map.get(int(data["creg_stat"]), "Searching...")
+            elif data.get("creg") is not None:
+                creg_raw = str(data["creg"]).strip()
+                sess.creg = creg_raw[:32]
+                if data.get("cell_registered"):
+                    sess.network_state = "Roaming" if creg_raw.endswith(",5") else "Registered (Home)"
+                elif creg_raw.endswith(",2"):
+                    sess.network_state = "Searching..."
+                elif creg_raw.endswith(",3"):
+                    sess.network_state = "Registration Denied"
+                else:
+                    sess.network_state = "Not Registered"
+
+            if data.get("sim_used") is not None:
+                sess.sim_used = int(data["sim_used"])
+            if data.get("sim_size") is not None:
+                sess.sim_size = int(data["sim_size"]) or 30
+            if data.get("modem_state"):
+                sess.modem_state = str(data["modem_state"])[:64]
+            elif data.get("modem_ready") is not None:
+                sess.modem_state = "Ready" if sess.modem_ready else "No UART"
+
+        clear_sim_identity = bool(
+            sim_missing_or_locked
+            or modem_down
+            or ("imsi" in data and not sess.imsi)
+        )
+        clear_iccid_identity = bool(
+            sim_missing_or_locked
+            or modem_down
+            or ("iccid" in data and not sess.iccid)
+        )
         if data.get("gateway_ip") is not None:
             sess.gateway_ip = str(data["gateway_ip"])[:64]
         if data.get("subnet_mask") is not None:
@@ -2452,8 +2514,8 @@ class Esp32Manager:
                         battery_pct = COALESCE(%s, battery_pct),
                         charging = %s,
                         imei = CASE WHEN %s <> '' THEN %s ELSE imei END,
-                        imsi = CASE WHEN %s <> '' THEN %s ELSE imsi END,
-                        iccid = CASE WHEN %s <> '' THEN %s ELSE iccid END,
+                        imsi = CASE WHEN %s OR %s <> '' THEN %s ELSE imsi END,
+                        iccid = CASE WHEN %s OR %s <> '' THEN %s ELSE iccid END,
                         last_seen_at = now()
                     WHERE node_id = %s
                     RETURNING phone_id
@@ -2478,8 +2540,10 @@ class Esp32Manager:
                         sess.charging,
                         sess.imei,
                         sess.imei,
+                        clear_sim_identity,
                         sess.imsi,
                         sess.imsi,
+                        clear_iccid_identity,
                         sess.iccid,
                         sess.iccid,
                         sess.node_id,

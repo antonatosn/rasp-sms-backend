@@ -1272,3 +1272,97 @@ def test_unbound_esp32_telemetry_does_not_steal_usb_sim():
         usb_worker._update_telemetry_db.assert_not_awaited()
 
     asyncio.run(_run())
+
+
+def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
+    """When an ESP32 node has no SIM (or board is swapped), stale IMSI/carrier/signal/Ready must be cleared."""
+    async def _run():
+        mgr = Esp32Manager()
+        sess = mgr.get_or_create_session("tcall-3")
+        sess.ws = AsyncMock()
+        sess.imei = "868428045211517"
+        sess.imsi = "202053024325684"
+        sess.iccid = "89300500204448096132"
+        sess.net_name = "Vodafone GR"
+        sess.net_code = "20205"
+        sess.signal = 48
+        sess.csq_rssi = 15
+        sess.modem_state = "Ready"
+        sess.network_state = "Registered (Home)"
+
+        conn_cm, _, mock_cur = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": None}])
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm),
+            patch("app.services.esp32_manager.hub.broadcast"),
+        ):
+            await mgr.handle_node_event(
+                "tcall-3",
+                {
+                    "type": "heartbeat",
+                    "modem_ready": True,
+                    "cpin": "NO_SIM_OR_ERROR",
+                    "imei": "866782044339402",
+                    "imsi": "",
+                    "iccid": "",
+                    "net_name": "",
+                    "csq_rssi": 16,
+                    "creg": "0,0",
+                    "cell_registered": False,
+                },
+            )
+
+        assert sess.imei == "866782044339402"
+        assert sess.imsi == ""
+        assert sess.iccid == ""
+        assert sess.net_name == ""
+        assert sess.net_code == ""
+        assert sess.signal == 0
+        assert sess.csq_rssi is None
+        assert sess.modem_state == "No SIM"
+        assert sess.network_state == "No SIM"
+
+        # Verify UPDATE esp32_node passes clear_sim_identity=True so DB stale IMSI/ICCID are overwritten
+        update_call = mock_cur.execute.call_args_list[0]
+        params = update_call.args[1]
+        assert params[19] is True and params[20] == ""  # clear_sim_identity + empty imsi
+        assert params[22] is True and params[23] == ""  # clear_iccid_identity + empty iccid
+
+        # Verify list_nodes returns live empty IMSI/ICCID even if DB row still had stale values
+        db_row = {
+            "node_id": "tcall-3",
+            "label": "tcall-3",
+            "phone_id": None,
+            "api_key_prefix": "tcall_abc",
+            "board_revision": "v1.3",
+            "pmu_chip": "IP5306",
+            "firmware_version": "2.7.0-ipv6",
+            "mac_address": "E8:31:CD:61:21:08",
+            "local_ip": "172.16.53.218",
+            "wifi_ssid": "Antonatos",
+            "wifi_rssi": -60,
+            "free_heap": 180000,
+            "uptime_sec": 300,
+            "battery_mv": 4200,
+            "battery_pct": 100,
+            "charging": False,
+            "imei": "868428045211517",
+            "imsi": "202053024325684",
+            "iccid": "89300500204448096132",
+            "created_at": None,
+            "last_seen_at": None,
+            "sim_label": None,
+            "sim_color": None,
+            "sim_active": None,
+        }
+        conn_cm_list, _, _ = _make_mock_get_conn(fetchall_side_effect=[[db_row]])
+        with patch("app.services.esp32_manager.get_conn", conn_cm_list):
+            nodes = await mgr.list_nodes()
+        assert len(nodes) == 1
+        assert nodes[0]["imsi"] == ""
+        assert nodes[0]["iccid"] == ""
+        assert nodes[0]["net_name"] == ""
+        assert nodes[0]["signal"] == 0
+        assert nodes[0]["modem_state"] == "No SIM"
+        assert nodes[0]["network_state"] == "No SIM"
+
+    asyncio.run(_run())
