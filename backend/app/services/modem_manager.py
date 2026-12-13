@@ -26,6 +26,20 @@ def _strip_tz(dt: Any) -> datetime:
     return datetime.now().replace(microsecond=0)
 
 
+def _is_network_ready_for_tx(network_state: str | None) -> bool:
+    """
+    Return False when telemetry explicitly reports an unregistered cellular state
+    (e.g. Searching..., Registration Denied, No SIM, No Modem, Not Registered)
+    so queued SMSes wait for tower registration instead of hammering AT+CMGS.
+    """
+    if not network_state:
+        return True
+    ns = str(network_state).strip().lower()
+    if not ns:
+        return True
+    return ns in ("ready", "registered (home)", "roaming", "registered (roaming)")
+
+
 class SimModemWorker:
     """Async per-SIM outbound dispatcher and telemetry bridge for Go Agent or ESP32 modems."""
 
@@ -540,6 +554,7 @@ class SimModemWorker:
                             pass
                         continue
 
+                    tel = agent_manager.get_modem_telemetry(self.agent_id, self.modem_key)
                     if not self._connected:
                         self._connected = True
                         self.active_state = "active"
@@ -547,10 +562,14 @@ class SimModemWorker:
                         self.modem_state = "Idle"
                         self.last_result = "success"
                         self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        tel = agent_manager.get_modem_telemetry(self.agent_id, self.modem_key)
                         await self._update_telemetry_db(tel)
 
-                    await self._process_outbound_queue()
+                    if _is_network_ready_for_tx(tel.get("network_state")):
+                        if self.modem_state.startswith("Waiting for Network"):
+                            self.modem_state = "Idle"
+                        await self._process_outbound_queue()
+                    else:
+                        self.modem_state = f"Waiting for Network ({tel.get('network_state')})"
                     self.wake_event.clear()
                     try:
                         await asyncio.wait_for(self.wake_event.wait(), timeout=2.0)
@@ -576,6 +595,7 @@ class SimModemWorker:
                             pass
                         continue
 
+                    tel = esp32_manager.get_node_telemetry(node_id)
                     if not self._connected:
                         self._connected = True
                         self.active_state = "active"
@@ -583,10 +603,14 @@ class SimModemWorker:
                         self.modem_state = "Idle"
                         self.last_result = "success"
                         self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        tel = esp32_manager.get_node_telemetry(node_id)
                         await self._update_telemetry_db(tel)
 
-                    await self._process_outbound_queue()
+                    if _is_network_ready_for_tx(tel.get("network_state")):
+                        if self.modem_state.startswith("Waiting for Network"):
+                            self.modem_state = "Idle"
+                        await self._process_outbound_queue()
+                    else:
+                        self.modem_state = f"Waiting for Network ({tel.get('network_state')})"
                     self.wake_event.clear()
                     try:
                         await asyncio.wait_for(self.wake_event.wait(), timeout=2.0)

@@ -1582,3 +1582,40 @@ def test_esp32_ws_accepts_unescaped_gsm7_control_chars_without_disconnect():
 
     assert len(received_payloads) == 1
     assert received_payloads[0]["sender"] == "6D4BD3C0"
+
+
+def test_esp32_worker_waits_for_cellular_registration_before_sending_outbound():
+    async def _run():
+        w = SimModemWorker(ModemManager(), "6970815146", "202053024325684", "esp32://tcall-3", True)
+        # 1st loop: Searching... (must NOT dispatch outbound); 2nd loop: Registered (Home) (dispatches & stops)
+        tels = iter(
+            [
+                {"imei": "868428045211517", "network_state": "Searching..."},
+                {"imei": "868428045211517", "network_state": "Registered (Home)"},
+            ]
+        )
+        observed_states: list[str] = []
+
+        async def fake_wait_for(_coro, timeout=2.0):
+            _coro.close()
+            observed_states.append(w.modem_state)
+
+        with (
+            patch("app.services.esp32_manager.esp32_manager.is_node_online", return_value=True),
+            patch("app.services.esp32_manager.esp32_manager.get_node_telemetry", side_effect=lambda _nid: next(tels)),
+            patch.object(w, "_update_telemetry_db", new_callable=AsyncMock),
+            patch.object(
+                w,
+                "_process_outbound_queue",
+                new_callable=AsyncMock,
+                side_effect=lambda: setattr(w, "_stop_requested", True),
+            ) as mock_process,
+            patch("app.services.modem_manager.asyncio.wait_for", side_effect=fake_wait_for),
+        ):
+            await w._run_loop()
+
+        assert mock_process.await_count == 1
+        assert observed_states[0] == "Waiting for Network (Searching...)"
+        assert w.modem_state == "Idle"
+
+    asyncio.run(_run())
