@@ -2382,19 +2382,6 @@ class Esp32Manager:
                 if data.get("signal_dbm") is not None:
                     sess.signal_dbm = int(data["signal_dbm"])
 
-            if data.get("net_code") is not None:
-                sess.net_code = str(data["net_code"]).strip()[:16]
-            if data.get("net_name") is not None:
-                sess.net_name = str(data["net_name"]).strip()[:64]
-            if not sess.net_name and sess.net_code in GSM_NETWORK_NAMES:
-                sess.net_name = GSM_NETWORK_NAMES[sess.net_code]
-            if not sess.net_name and sess.imsi and len(sess.imsi) >= 5:
-                mcc_mnc = sess.imsi[:5]
-                if mcc_mnc in GSM_NETWORK_NAMES:
-                    sess.net_name = GSM_NETWORK_NAMES[mcc_mnc]
-                    if not sess.net_code:
-                        sess.net_code = mcc_mnc
-
             if data.get("network_state"):
                 sess.network_state = str(data["network_state"])[:64]
             elif data.get("creg_stat") is not None:
@@ -2416,8 +2403,34 @@ class Esp32Manager:
                     sess.network_state = "Searching..."
                 elif creg_raw.endswith(",3"):
                     sess.network_state = "Registration Denied"
+                elif creg_raw.endswith(",4"):
+                    sess.network_state = "Unknown"
                 else:
                     sess.network_state = "Not Registered"
+
+            has_reg_info = any(k in data for k in ("cell_registered", "creg", "creg_stat", "network_state"))
+            explicitly_unregistered = (
+                data.get("cell_registered") is False
+                or (has_reg_info and sess.network_state not in ("Registered (Home)", "Roaming"))
+            )
+
+            if data.get("net_code") is not None:
+                sess.net_code = str(data["net_code"]).strip()[:16]
+            if data.get("net_name") is not None:
+                sess.net_name = str(data["net_name"]).strip()[:64]
+            if not explicitly_unregistered:
+                if not sess.net_name and sess.net_code in GSM_NETWORK_NAMES:
+                    sess.net_name = GSM_NETWORK_NAMES[sess.net_code]
+                if not sess.net_name and sess.imsi and len(sess.imsi) >= 5:
+                    mcc_mnc = sess.imsi[:5]
+                    if mcc_mnc in GSM_NETWORK_NAMES:
+                        sess.net_name = GSM_NETWORK_NAMES[mcc_mnc]
+                        if not sess.net_code:
+                            sess.net_code = mcc_mnc
+            else:
+                # Never display a fabricated carrier name when the modem is unregistered / denied
+                sess.net_name = ""
+                sess.net_code = ""
 
             if data.get("sim_used") is not None:
                 sess.sim_used = int(data["sim_used"])
@@ -2426,7 +2439,12 @@ class Esp32Manager:
             if data.get("modem_state"):
                 sess.modem_state = str(data["modem_state"])[:64]
             elif data.get("modem_ready") is not None:
-                sess.modem_state = "Ready" if sess.modem_ready else "No UART"
+                if not sess.modem_ready:
+                    sess.modem_state = "No UART"
+                elif explicitly_unregistered and sess.network_state:
+                    sess.modem_state = sess.network_state
+                else:
+                    sess.modem_state = "Ready"
 
         clear_sim_identity = bool(
             sim_missing_or_locked

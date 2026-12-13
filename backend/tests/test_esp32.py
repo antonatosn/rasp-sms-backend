@@ -1365,4 +1365,31 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
         assert nodes[0]["modem_state"] == "No SIM"
         assert nodes[0]["network_state"] == "No SIM"
 
+        # Registration Denied (CREG=0,3) with unlocked SIM must NOT fabricate carrier or show "Ready"
+        conn_cm_denied, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": None}, None])
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_denied),
+            patch("app.services.esp32_manager.hub.broadcast"),
+        ):
+            await mgr.handle_node_event(
+                "tcall-2",
+                {
+                    "type": "heartbeat",
+                    "modem_ready": True,
+                    "cpin": "READY",
+                    "imei": "868428048819548",
+                    "imsi": "202053024325683",
+                    "iccid": "89300500204448096124",
+                    "net_name": "",
+                    "csq_rssi": 25,
+                    "creg": "0,3",
+                    "cell_registered": False,
+                },
+            )
+        sess2 = mgr.get_or_create_session("tcall-2")
+        assert sess2.imsi == "202053024325683"
+        assert sess2.net_name == ""
+        assert sess2.network_state == "Registration Denied"
+        assert sess2.modem_state == "Registration Denied"
+
     asyncio.run(_run())
