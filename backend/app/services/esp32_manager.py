@@ -2514,29 +2514,30 @@ class Esp32Manager:
             sess.locate_remaining_sec = max(0, int(data["locate_remaining_sec"]))
 
         # Persist telemetry snapshot in `esp32_node` and resolve `phone_id`
+        rebound_phone_ids: list[str] = []
         async with get_conn() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    UPDATE esp32_node
-                    SET board_revision = COALESCE(NULLIF(%s, 'auto'), board_revision),
-                        pmu_chip = CASE WHEN %s <> '' THEN %s ELSE pmu_chip END,
-                        firmware_version = CASE WHEN %s <> '' THEN %s ELSE firmware_version END,
-                        mac_address = CASE WHEN %s <> '' THEN %s ELSE mac_address END,
-                        local_ip = CASE WHEN %s <> '' THEN %s ELSE local_ip END,
-                        wifi_ssid = CASE WHEN %s <> '' THEN %s ELSE wifi_ssid END,
-                        wifi_rssi = COALESCE(%s, wifi_rssi),
-                        free_heap = COALESCE(%s, free_heap),
-                        uptime_sec = COALESCE(%s, uptime_sec),
-                        battery_mv = COALESCE(%s, battery_mv),
-                        battery_pct = COALESCE(%s, battery_pct),
+                    UPDATE esp32_node n
+                    SET board_revision = COALESCE(NULLIF(%s, 'auto'), n.board_revision),
+                        pmu_chip = CASE WHEN %s <> '' THEN %s ELSE n.pmu_chip END,
+                        firmware_version = CASE WHEN %s <> '' THEN %s ELSE n.firmware_version END,
+                        mac_address = CASE WHEN %s <> '' THEN %s ELSE n.mac_address END,
+                        local_ip = CASE WHEN %s <> '' THEN %s ELSE n.local_ip END,
+                        wifi_ssid = CASE WHEN %s <> '' THEN %s ELSE n.wifi_ssid END,
+                        wifi_rssi = COALESCE(%s, n.wifi_rssi),
+                        free_heap = COALESCE(%s, n.free_heap),
+                        uptime_sec = COALESCE(%s, n.uptime_sec),
+                        battery_mv = COALESCE(%s, n.battery_mv),
+                        battery_pct = COALESCE(%s, n.battery_pct),
                         charging = %s,
-                        imei = CASE WHEN %s <> '' THEN %s ELSE imei END,
-                        imsi = CASE WHEN %s OR %s <> '' THEN %s ELSE imsi END,
-                        iccid = CASE WHEN %s OR %s <> '' THEN %s ELSE iccid END,
+                        imei = CASE WHEN %s <> '' THEN %s ELSE n.imei END,
+                        imsi = CASE WHEN %s OR %s <> '' THEN %s ELSE n.imsi END,
+                        iccid = CASE WHEN %s OR %s <> '' THEN %s ELSE n.iccid END,
                         last_seen_at = now()
-                    WHERE node_id = %s
-                    RETURNING phone_id
+                    WHERE n.node_id = %s
+                    RETURNING n.phone_id, (SELECT s.imsi FROM sim s WHERE s.phone_id = n.phone_id) AS bound_sim_imsi
                     """,
                     (
                         sess.board_revision,
@@ -2568,8 +2569,24 @@ class Esp32Manager:
                     ),
                 )
                 row = await cur.fetchone()
-                if row and row["phone_id"]:
-                    sess.phone_id = str(row["phone_id"])
+                current_pid = str(row["phone_id"]) if (row and row.get("phone_id")) else None
+                bound_sim_imsi = str(row.get("bound_sim_imsi") or "").strip() if row else ""
+
+                # If a different SIM card was swapped into this board (or SIM removed), detach the stale phone_id first
+                if current_pid and bound_sim_imsi and (clear_sim_identity or (sess.imsi and sess.imsi != bound_sim_imsi)):
+                    await cur.execute(
+                        "UPDATE esp32_node SET phone_id = NULL WHERE node_id = %s",
+                        (sess.node_id,),
+                    )
+                    await cur.execute(
+                        "UPDATE sim SET device_path = '', updated_at = now() WHERE phone_id = %s AND device_path = %s",
+                        (current_pid, f"esp32://{sess.node_id}"),
+                    )
+                    rebound_phone_ids.append(current_pid)
+                    current_pid = None
+
+                if current_pid:
+                    sess.phone_id = current_pid
                 else:
                     sess.phone_id = None
                     if sess.imsi:
@@ -2579,19 +2596,46 @@ class Esp32Manager:
                             SELECT phone_id FROM sim
                             WHERE device_path = %s
                                OR (imsi = %s AND imsi <> '' AND (COALESCE(device_path, '') = '' OR device_path LIKE 'esp32://%%'))
-                            ORDER BY (device_path = %s) DESC
+                            ORDER BY (imsi = %s) DESC, (device_path = %s) DESC
                             LIMIT 1
                             """,
-                            (f"esp32://{sess.node_id}", sess.imsi, f"esp32://{sess.node_id}"),
+                            (f"esp32://{sess.node_id}", sess.imsi, sess.imsi, f"esp32://{sess.node_id}"),
                         )
                         sim_row = await cur.fetchone()
                         if sim_row:
                             sess.phone_id = str(sim_row["phone_id"])
+                            # Ensure at most ONE ESP32 node owns a given phone_id (handles physical SIM swaps)
+                            await cur.execute(
+                                "UPDATE esp32_node SET phone_id = NULL WHERE phone_id = %s AND node_id <> %s",
+                                (sess.phone_id, sess.node_id),
+                            )
+                            for other_id, other_sess in self.sessions.items():
+                                if other_id != sess.node_id and other_sess.phone_id == sess.phone_id:
+                                    other_sess.phone_id = None
                             await cur.execute(
                                 "UPDATE esp32_node SET phone_id = %s WHERE node_id = %s",
                                 (sess.phone_id, sess.node_id),
                             )
+                            await cur.execute(
+                                """
+                                UPDATE sim
+                                SET device_path = %s, updated_at = now()
+                                WHERE phone_id = %s
+                                  AND (COALESCE(device_path, '') = '' OR device_path LIKE 'esp32://%%')
+                                """,
+                                (f"esp32://{sess.node_id}", sess.phone_id),
+                            )
+                            rebound_phone_ids.append(sess.phone_id)
                 await conn.commit()
+
+        if rebound_phone_ids and callable(getattr(modem_manager, "reload_sim", None)):
+            for rpid in dict.fromkeys(rebound_phone_ids):
+                try:
+                    reload_res = modem_manager.reload_sim(rpid)
+                    if asyncio.iscoroutine(reload_res):
+                        await reload_res
+                except Exception as exc:
+                    logger.warning("Failed to reload worker after ESP32 SIM swap for '%s': %s", rpid, exc)
 
         # Sync worker telemetry only if that worker is not bound to USB or another ESP32 node
         if sess.phone_id:

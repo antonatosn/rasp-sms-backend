@@ -1393,3 +1393,69 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
         assert sess2.modem_state == "Registration Denied"
 
     asyncio.run(_run())
+
+
+def test_esp32_sim_swap_rebinds_exclusively_without_duplicate_phone_id():
+    """Swapping a SIM from tcall-2 into tcall-1 detaches stale binding on tcall-2 and moves phone_id exclusively."""
+    async def _run():
+        mgr = Esp32Manager()
+        sess1 = mgr.get_or_create_session("tcall-1")
+        sess2 = mgr.get_or_create_session("tcall-2", "6934941181")
+
+        # 1. tcall-2 now reports SIM ...685 while DB still had it bound to 6934941181 (...683) -> detaches 6934941181 & binds 6936600865
+        conn_cm_2, _, mock_cur_2 = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"phone_id": "6934941181", "bound_sim_imsi": "202053024325683"},
+                {"phone_id": "6936600865"},
+            ]
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_2),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock) as mock_reload,
+        ):
+            await mgr.handle_node_event(
+                "tcall-2",
+                {
+                    "type": "heartbeat",
+                    "modem_ready": True,
+                    "cpin": "READY",
+                    "imsi": "202053024325685",
+                    "creg": "0,1",
+                    "cell_registered": True,
+                },
+            )
+            assert sess2.phone_id == "6936600865"
+            sqls_2 = [str(c.args[0]) for c in mock_cur_2.execute.call_args_list]
+            assert any("SET phone_id = NULL WHERE node_id = %s" in s for s in sqls_2)
+            assert any("SET phone_id = NULL WHERE phone_id = %s AND node_id <> %s" in s for s in sqls_2)
+            assert mock_reload.await_count == 2
+
+        # 2. Simulate duplicate in-memory stale holder, then tcall-1 reports SIM ...683 -> claims 6934941181 exclusively
+        sess2.phone_id = "6934941181"
+        conn_cm_1, _, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"phone_id": None, "bound_sim_imsi": None},
+                {"phone_id": "6934941181"},
+            ]
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_1),
+            patch("app.services.esp32_manager.hub.broadcast"),
+            patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock),
+        ):
+            await mgr.handle_node_event(
+                "tcall-1",
+                {
+                    "type": "heartbeat",
+                    "modem_ready": True,
+                    "cpin": "READY",
+                    "imsi": "202053024325683",
+                    "creg": "0,1",
+                    "cell_registered": True,
+                },
+            )
+        assert sess1.phone_id == "6934941181"
+        assert sess2.phone_id is None
+
+    asyncio.run(_run())
