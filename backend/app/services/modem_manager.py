@@ -479,34 +479,64 @@ class SimModemWorker:
         if not messages:
             return
         for msg in messages:
+            source_event_id = str(msg.get("source_event_id") or "").strip()[:64] or None
+            deduped = False
+            new_row = None
             async with get_conn() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute(
-                        """
-                        INSERT INTO inbox (
-                            "ReceivingDateTime", "Text", "SenderNumber", "Coding",
-                            "UDH", "SMSCNumber", "Class", "TextDecoded", "RecipientID", "Processed"
+                    if source_event_id:
+                        await cur.execute(
+                            "SELECT inbox_id FROM inbox_meta WHERE source_event_id = %s LIMIT 1",
+                            (source_event_id,),
                         )
-                        VALUES (%s, '', %s, %s, %s, %s, %s, %s, %s, false)
-                        RETURNING "ID"
-                        """,
-                        (
-                            msg["dt"],
-                            str(msg["sender"]).replace("\x00", ""),
-                            msg["coding"],
-                            str(msg.get("udh") or "").strip().upper()[:40],
-                            str(msg.get("smsc") or "").replace("\x00", ""),
-                            msg["class"],
-                            encrypt_sms_text(str(msg["text"]).replace("\x00", ""), table="inbox"),
-                            self.phone_id,
-                        ),
-                    )
-                    new_row = await cur.fetchone()
-                    await cur.execute(
-                        'UPDATE phones SET "Received" = "Received" + %s, "UpdatedInDB" = LOCALTIMESTAMP(0) WHERE "ID" = %s',
-                        (msg.get("parts_count", 1), self.phone_id),
-                    )
-                    await conn.commit()
+                        if await cur.fetchone():
+                            deduped = True
+                    if not deduped:
+                        try:
+                            await cur.execute(
+                                """
+                                INSERT INTO inbox (
+                                    "ReceivingDateTime", "Text", "SenderNumber", "Coding",
+                                    "UDH", "SMSCNumber", "Class", "TextDecoded", "RecipientID", "Processed"
+                                )
+                                VALUES (%s, '', %s, %s, %s, %s, %s, %s, %s, false)
+                                RETURNING "ID"
+                                """,
+                                (
+                                    msg["dt"],
+                                    str(msg["sender"]).replace("\x00", ""),
+                                    msg["coding"],
+                                    str(msg.get("udh") or "").strip().upper()[:40],
+                                    str(msg.get("smsc") or "").replace("\x00", ""),
+                                    msg["class"],
+                                    encrypt_sms_text(str(msg["text"]).replace("\x00", ""), table="inbox"),
+                                    self.phone_id,
+                                ),
+                            )
+                            new_row = await cur.fetchone()
+                            if source_event_id and new_row and new_row.get("ID") is not None:
+                                await cur.execute(
+                                    "UPDATE inbox_meta SET source_event_id = %s WHERE inbox_id = %s",
+                                    (source_event_id, int(new_row["ID"])),
+                                )
+                            await cur.execute(
+                                'UPDATE phones SET "Received" = "Received" + %s, "UpdatedInDB" = LOCALTIMESTAMP(0) WHERE "ID" = %s',
+                                (msg.get("parts_count", 1), self.phone_id),
+                            )
+                            await conn.commit()
+                        except Exception as exc:
+                            if source_event_id and (
+                                "UniqueViolation" in type(exc).__name__
+                                or "inbox_meta_source_event_idx" in str(exc)
+                            ):
+                                await conn.rollback()
+                                deduped = True
+                            else:
+                                raise
+
+            if deduped:
+                self.log(f"Deduplicated retried SMS event_id={source_event_id}")
+                continue
 
             inbox_id = new_row["ID"] if new_row else None
             preview = msg["text"].replace("\n", " ")[:60]

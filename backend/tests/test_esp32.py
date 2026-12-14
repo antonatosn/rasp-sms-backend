@@ -1619,3 +1619,122 @@ def test_esp32_worker_waits_for_cellular_registration_before_sending_outbound():
         assert w.modem_state == "Idle"
 
     asyncio.run(_run())
+
+
+def test_esp32_sms_received_deduplicates_by_event_id_fallback():
+    async def _run():
+        mgr = Esp32Manager()
+        mgr.get_or_create_session("tcall-dedup", None)
+
+        # 1st attempt: not in inbox_meta -> inserts inbox and stamps source_event_id
+        conn_cm_1, mock_conn_1, mock_cur_1 = _make_mock_get_conn(
+            fetchone_side_effect=[None, {"ID": 777}]
+        )
+        with patch("app.services.esp32_manager.get_conn", conn_cm_1):
+            res1 = await mgr.handle_node_event(
+                "tcall-dedup",
+                {
+                    "type": "sms_received",
+                    "event_id": "sms-0123456789abcdef0123456789abcdef",
+                    "sender": "+306912345678",
+                    "text": "OTP 123456",
+                },
+            )
+        assert res1 == {"ok": True}
+        assert mock_conn_1.commit.await_count == 1
+        sqls_1 = [str(c.args[0]) for c in mock_cur_1.execute.call_args_list]
+        assert any("SELECT inbox_id FROM inbox_meta WHERE source_event_id" in s for s in sqls_1)
+        assert any("INSERT INTO inbox" in s for s in sqls_1)
+        assert any("UPDATE inbox_meta SET source_event_id" in s for s in sqls_1)
+
+        # 2nd attempt (retry after dropped ACK): found in inbox_meta -> returns ok=True without INSERT
+        conn_cm_2, mock_conn_2, mock_cur_2 = _make_mock_get_conn(
+            fetchone_side_effect=[{"inbox_id": 777}]
+        )
+        with patch("app.services.esp32_manager.get_conn", conn_cm_2):
+            res2 = await mgr.handle_node_event(
+                "tcall-dedup",
+                {
+                    "type": "sms_received",
+                    "event_id": "sms-0123456789abcdef0123456789abcdef",
+                    "sender": "+306912345678",
+                    "text": "OTP 123456",
+                },
+            )
+        assert res2["ok"] is True
+        assert res2["deduplicated"] is True
+        assert res2["inbox_id"] == 777
+        assert mock_conn_2.commit.await_count == 0
+        sqls_2 = [str(c.args[0]) for c in mock_cur_2.execute.call_args_list]
+        assert not any("INSERT INTO inbox" in s for s in sqls_2)
+
+        # 3rd attempt: concurrent race hits inbox_meta_source_event_idx -> rollback & return ok=True
+        class UniqueViolation(Exception):
+            pass
+
+        conn_cm_3, mock_conn_3, mock_cur_3 = _make_mock_get_conn(
+            fetchone_side_effect=[None, {"ID": 778}]
+        )
+        mock_conn_3.rollback = AsyncMock()
+        orig_execute = mock_cur_3.execute
+
+        async def racing_execute(sql, params=None):
+            if "UPDATE inbox_meta SET source_event_id" in str(sql):
+                raise UniqueViolation("duplicate key value violates unique constraint inbox_meta_source_event_idx")
+            return await orig_execute(sql, params)
+
+        mock_cur_3.execute = AsyncMock(side_effect=racing_execute)
+        with patch("app.services.esp32_manager.get_conn", conn_cm_3):
+            res3 = await mgr.handle_node_event(
+                "tcall-dedup",
+                {
+                    "type": "sms_received",
+                    "event_id": "sms-0123456789abcdef0123456789abcdef",
+                    "sender": "+306912345678",
+                    "text": "OTP 123456",
+                },
+            )
+        assert res3 == {"ok": True, "deduplicated": True}
+        assert mock_conn_3.rollback.await_count == 1
+        assert mock_conn_3.commit.await_count == 0
+
+    asyncio.run(_run())
+
+
+def test_esp32_worker_process_incoming_deduplicates_by_source_event_id():
+    async def _run():
+        w = SimModemWorker(ModemManager(), "6934941181", "202053024325683", "esp32://tcall-1", True)
+        msg = {
+            "sender": "+306912345678",
+            "text": "OTP 999888",
+            "dt": datetime(2026, 12, 14, 14, 0, 0),
+            "coding": "Default_No_Compression",
+            "udh": "",
+            "smsc": "",
+            "class": -1,
+            "parts_count": 1,
+            "source_event_id": "sms-abcdef0123456789abcdef0123456789",
+        }
+
+        # Fresh insert writes inbox + source_event_id + phones.Received
+        conn_cm_1, mock_conn_1, mock_cur_1 = _make_mock_get_conn(
+            fetchone_side_effect=[None, {"ID": 901}]
+        )
+        with patch("app.services.modem_manager.get_conn", conn_cm_1):
+            await w._process_incoming_messages([msg])
+        assert mock_conn_1.commit.await_count == 1
+        sqls_1 = [str(c.args[0]) for c in mock_cur_1.execute.call_args_list]
+        assert any("UPDATE inbox_meta SET source_event_id" in s for s in sqls_1)
+
+        # Retried duplicate is skipped without INSERT or phones increment
+        conn_cm_2, mock_conn_2, mock_cur_2 = _make_mock_get_conn(
+            fetchone_side_effect=[{"inbox_id": 901}]
+        )
+        with patch("app.services.modem_manager.get_conn", conn_cm_2):
+            await w._process_incoming_messages([msg])
+        assert mock_conn_2.commit.await_count == 0
+        sqls_2 = [str(c.args[0]) for c in mock_cur_2.execute.call_args_list]
+        assert not any("INSERT INTO inbox" in s for s in sqls_2)
+        assert not any("UPDATE phones" in s for s in sqls_2)
+
+    asyncio.run(_run())

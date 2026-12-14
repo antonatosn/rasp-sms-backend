@@ -2248,8 +2248,8 @@ class Esp32Manager:
             return {"ok": True}
 
         if ev_type == "sms_received":
-            await self._handle_sms_received(sess, data, modem_manager)
-            return {"ok": True}
+            res = await self._handle_sms_received(sess, data, modem_manager)
+            return res if isinstance(res, dict) else {"ok": True}
 
         if ev_type == "delivery_report":
             await self._handle_delivery_report(sess, data, modem_manager)
@@ -2694,7 +2694,8 @@ class Esp32Manager:
         sess: Esp32Session,
         data: dict[str, Any],
         modem_manager: Any,
-    ) -> None:
+    ) -> dict[str, Any]:
+        event_id = str(data.get("event_id") or "").strip()[:64] or None
         raw_pdu = str(data.get("pdu") or "").strip()
         decoded_pdu = decode_deliver_pdu(raw_pdu) if raw_pdu else None
         if decoded_pdu:
@@ -2729,37 +2730,64 @@ class Esp32Manager:
             "class": class_code,
             "locations": [],
             "parts_count": max(1, int(data.get("parts_count", 1))),
+            "source_event_id": event_id,
         }
 
         if sess.phone_id and sess.phone_id in modem_manager.workers:
             w = modem_manager.workers[sess.phone_id]
             await w._process_incoming_messages([msg_obj])
-            return
+            return {"ok": True}
 
-        # Fallback: insert directly into `inbox` if worker is not active
+        # Fallback: insert directly into `inbox` if worker is not active (idempotent on event_id)
         target_phone_id = sess.phone_id or sess.node_id
         async with get_conn() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    INSERT INTO inbox (
-                        "ReceivingDateTime", "Text", "SenderNumber", "Coding",
-                        "UDH", "SMSCNumber", "Class", "TextDecoded", "RecipientID", "Processed"
+                if event_id:
+                    await cur.execute(
+                        "SELECT inbox_id FROM inbox_meta WHERE source_event_id = %s LIMIT 1",
+                        (event_id,),
                     )
-                    VALUES (%s, '', %s, %s, %s, %s, %s, %s, %s, false)
-                    """,
-                    (
-                        msg_obj["dt"],
-                        msg_obj["sender"],
-                        msg_obj["coding"],
-                        msg_obj["udh"],
-                        msg_obj["smsc"],
-                        msg_obj["class"],
-                        encrypt_sms_text(msg_obj["text"], table="inbox"),
-                        target_phone_id,
-                    ),
-                )
-                await conn.commit()
+                    dup = await cur.fetchone()
+                    if dup:
+                        return {"ok": True, "inbox_id": int(dup["inbox_id"]), "deduplicated": True}
+                try:
+                    await cur.execute(
+                        """
+                        INSERT INTO inbox (
+                            "ReceivingDateTime", "Text", "SenderNumber", "Coding",
+                            "UDH", "SMSCNumber", "Class", "TextDecoded", "RecipientID", "Processed"
+                        )
+                        VALUES (%s, '', %s, %s, %s, %s, %s, %s, %s, false)
+                        RETURNING "ID"
+                        """,
+                        (
+                            msg_obj["dt"],
+                            msg_obj["sender"],
+                            msg_obj["coding"],
+                            msg_obj["udh"],
+                            msg_obj["smsc"],
+                            msg_obj["class"],
+                            encrypt_sms_text(msg_obj["text"], table="inbox"),
+                            target_phone_id,
+                        ),
+                    )
+                    if event_id:
+                        new_row = await cur.fetchone()
+                        if new_row and new_row.get("ID") is not None:
+                            await cur.execute(
+                                "UPDATE inbox_meta SET source_event_id = %s WHERE inbox_id = %s",
+                                (event_id, int(new_row["ID"])),
+                            )
+                    await conn.commit()
+                except Exception as exc:
+                    if event_id and (
+                        "UniqueViolation" in type(exc).__name__
+                        or "inbox_meta_source_event_idx" in str(exc)
+                    ):
+                        await conn.rollback()
+                        return {"ok": True, "deduplicated": True}
+                    raise
+        return {"ok": True}
 
     async def _handle_delivery_report(
         self,
