@@ -10,6 +10,7 @@
 [![CodeQL](https://img.shields.io/github/actions/workflow/status/antonatosn/rasp-sms-backend/codeql.yml?branch=main&label=CodeQL&logo=github&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/codeql.yml)
 [![Security Scan](https://img.shields.io/github/actions/workflow/status/antonatosn/rasp-sms-backend/security.yml?branch=main&label=security%20scan&logo=githubactions&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/security.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/antonatosn/rasp-sms-backend/badge)](https://scorecard.dev/viewer/?uri=github.com/antonatosn/rasp-sms-backend)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18171/badge)](https://www.bestpractices.dev/projects/18171)
 [![Coverage](https://img.shields.io/badge/coverage-%3E85%25%20enforced-brightgreen?logo=pytest&logoColor=white)](https://github.com/antonatosn/rasp-sms-backend/actions/workflows/ci.yml)
 
 [![Latest Release](https://img.shields.io/github/v/release/antonatosn/rasp-sms-backend?sort=semver&logo=github)](https://github.com/antonatosn/rasp-sms-backend/releases/latest)
