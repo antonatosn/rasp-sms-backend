@@ -2252,35 +2252,36 @@ class Esp32Manager:
             return res if isinstance(res, dict) else {"ok": True}
 
         if ev_type == "sms_undecodable":
-            raw_pdu = str(data.get("raw_pdu") or "").strip()[:512]
-            reason = str(data.get("reason") or "decode_failed").strip()[:120]
-            sim_index = data.get("sim_index")
+            raw_pdu = str(data.get("raw_pdu") or "").replace("\r", "").replace("\n", "").strip()[:512]
+            reason = str(data.get("reason") or "decode_failed").replace("\r", "").replace("\n", "").strip()[:120]
+            raw_slot = data.get("sim_index")
+            safe_slot = int(raw_slot) if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) else -1
             safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
             logger.warning(
-                "ESP32 %s reported undecodable SMS slot=%s reason=%s pdu=%s",
+                "ESP32 %s reported undecodable SMS slot=%d reason=%s pdu=%s",
                 safe_id,
-                sim_index,
+                safe_slot,
                 reason,
                 raw_pdu,
             )
             if sess.phone_id:
                 self._wake_bound_worker(
                     sess.phone_id,
-                    f"[ESP32:{node_id}] Undecodable SMS slot={sim_index} ({reason}) raw_pdu={raw_pdu}",
+                    f"[ESP32:{safe_id}] Undecodable SMS slot={safe_slot} ({reason}) raw_pdu={raw_pdu}",
                 )
             return {"ok": True, "logged": True}
 
         if ev_type == "modem_event":
-            ev_name = str(data.get("event") or "modem_event").strip()[:64]
-            detail = str(data.get("detail") or "").strip()[:240]
+            ev_name = str(data.get("event") or "modem_event").replace("\r", "").replace("\n", "").strip()[:64]
+            detail = str(data.get("detail") or "").replace("\r", "").replace("\n", "").strip()[:240]
             if data.get("cpin"):
-                sess.cpin = str(data["cpin"]).strip()[:32]
+                sess.cpin = str(data["cpin"]).replace("\r", "").replace("\n", "").strip()[:32]
             safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
             logger.warning("ESP32 %s modem_event '%s': %s", safe_id, ev_name, detail)
             if sess.phone_id:
                 self._wake_bound_worker(
                     sess.phone_id,
-                    f"[ESP32:{node_id}] {ev_name}: {detail}",
+                    f"[ESP32:{safe_id}] {ev_name}: {detail}",
                 )
             return {"ok": True}
 
