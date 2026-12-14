@@ -3,14 +3,22 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import secrets
 
-from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import Cookie, Depends, HTTPException, status
 
 from app.config import settings
 from app.db import get_conn
 
-ph = PasswordHasher()
+# Explicit OWASP Argon2id parameters (64 MiB memory, 3 iterations, 4 lanes)
+ph = PasswordHasher(
+    time_cost=3,
+    memory_cost=65536,
+    parallelism=4,
+    hash_len=32,
+    salt_len=16,
+    type=Type.ID,
+)
 
 
 @dataclass
@@ -35,8 +43,20 @@ def hash_password(password: str) -> str:
 def verify_password(password_hash: str, password: str) -> bool:
     try:
         return ph.verify(password_hash, password)
-    except VerifyMismatchError:
+    except (VerifyMismatchError, InvalidHashError, VerificationError):
         return False
+
+
+def verify_password_and_rehash(password_hash: str, password: str) -> tuple[bool, str | None]:
+    """Verify password with Argon2id and return an upgraded hash when parameters have tightened."""
+    if not verify_password(password_hash, password):
+        return False, None
+    try:
+        if ph.check_needs_rehash(password_hash):
+            return True, ph.hash(password)
+    except Exception:
+        pass
+    return True, None
 
 
 def hash_token(token: str) -> str:

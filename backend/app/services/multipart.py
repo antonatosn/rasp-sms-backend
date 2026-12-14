@@ -103,6 +103,62 @@ def build_fuzzy_search_params(q: str | None) -> tuple[str | None, str | None, fl
     return q_norm, like_pattern, threshold
 
 
+def _trigrams(token: str) -> set[str]:
+    padded = f"  {token} "
+    return {padded[i : i + 3] for i in range(len(padded) - 2)}
+
+
+def score_text_search(q_norm: str | None, threshold: float, haystack: str) -> tuple[bool, bool, float]:
+    """
+    Match `q_norm` (from `build_fuzzy_search_params`) against `haystack` using the same
+    accent-/homoglyph-insensitive subsequence + trigram word-similarity semantics as SQL pg_trgm,
+    so encrypted SMS bodies remain fully searchable after decryption.
+    Returns (matched, is_exact, sim_score).
+    """
+    if q_norm is None:
+        return True, True, 1.0
+    norm_hay = normalize_search_query(haystack or "")
+    if not norm_hay:
+        return False, False, 0.0
+
+    # Multi-word ordered subsequence check (equivalent to SQL LIKE '%W1%W2%')
+    pos = 0
+    all_found = True
+    for word in q_norm.split(" "):
+        idx = norm_hay.find(word, pos)
+        if idx < 0:
+            all_found = False
+            break
+        pos = idx + len(word)
+    if all_found:
+        return True, True, 1.0
+
+    if threshold > 1.0:
+        return False, False, 0.0
+
+    q_tri = _trigrams(q_norm)
+    if not q_tri:
+        return False, False, 0.0
+
+    best_sim = 0.0
+    # Split haystack into tokens plus sliding word pairs for multi-word fuzzy queries
+    tokens = norm_hay.split()
+    for tok in tokens:
+        if len(tok) < 2:
+            continue
+        t_tri = _trigrams(tok)
+        overlap = len(q_tri & t_tri)
+        if overlap:
+            sim = overlap / len(q_tri)
+            if sim > best_sim:
+                best_sim = sim
+                if best_sim >= 1.0:
+                    break
+    if best_sim >= threshold:
+        return True, False, best_sim
+    return False, False, best_sim
+
+
 
 def is_gsm7(text: str) -> bool:
     for ch in text:

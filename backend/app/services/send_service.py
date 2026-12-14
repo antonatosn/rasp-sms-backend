@@ -9,6 +9,7 @@ from app.auth import CurrentUser
 from app.db import get_conn
 from app.services.modem_manager import modem_manager
 from app.services.multipart import estimate_sms_parts
+from app.services.sms_crypto import encrypt_sms_text
 
 _CLEAN_DEST_RE = re.compile(r"[\s\-\.\(\)]+")
 _VALID_DEST_RE = re.compile(r"^(\+\d{7,15}|\d{2,15})$")
@@ -50,6 +51,7 @@ async def queue_sms(
     effective_text: str = est["effective_text"]
     parts_count = int(est["parts"])
     text_hash = hashlib.sha256(effective_text.encode("utf-8")).hexdigest()
+    stored_text = encrypt_sms_text(effective_text, table="outbound_message")
 
     async with get_conn() as conn:
         async with conn.cursor() as cur:
@@ -71,7 +73,7 @@ async def queue_sms(
                     out_id,
                     phone_id,
                     destination,
-                    effective_text,
+                    stored_text,
                     text_hash,
                     parts_count,
                     user.id,
@@ -94,4 +96,6 @@ async def queue_sms(
 
     # Wake the dedicated libGammu worker for this SIM immediately
     modem_manager.notify_outbox(phone_id)
-    return dict(outbound_row)
+    result = dict(outbound_row)
+    result["text_decoded"] = effective_text
+    return result

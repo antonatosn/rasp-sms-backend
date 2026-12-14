@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 import httpx
 
 from app.db import get_conn
+from app.services.sms_crypto import decrypt_sms_text_safe
 
 logger = logging.getLogger("sms.push")
 
@@ -249,7 +250,8 @@ async def dispatch_push_for_inbox_event(event: dict[str, Any]) -> int:
                 msg_row = await cur.fetchone()
                 if msg_row:
                     if msg_row.get("TextDecoded"):
-                        text_preview = str(msg_row["TextDecoded"])[:180]
+                        decrypted = decrypt_sms_text_safe(msg_row["TextDecoded"], table="inbox")
+                        text_preview = str(decrypted)[:180]
                     if msg_row.get("SenderNumber"):
                         sender = str(msg_row["SenderNumber"])
 

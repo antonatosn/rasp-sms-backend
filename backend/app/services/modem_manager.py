@@ -16,6 +16,7 @@ from app.db import get_conn
 from app.services.agent_manager import parse_agent_uri
 from app.services.events import hub
 from app.services.multipart import is_gsm7
+from app.services.sms_crypto import decrypt_sms_text_safe, encrypt_sms_text
 
 logger = logging.getLogger("sms.modem")
 
@@ -251,7 +252,7 @@ class SimModemWorker:
             out_id = int(row["id"])
             gammu_id = int(row["gammu_id"])
             dest = str(row["destination"])
-            text_decoded = str(row["text_decoded"])
+            text_decoded = decrypt_sms_text_safe(row["text_decoded"], table="outbound_message")
             creator = str(row["created_by_username"] or "admin")
             unicode_flag = not is_gsm7(text_decoded)
 
@@ -330,7 +331,7 @@ class SimModemWorker:
                                 (
                                     dest,
                                     "Unicode_No_Compression" if unicode_flag else "Default_No_Compression",
-                                    text_decoded,
+                                    encrypt_sms_text(text_decoded, table="sentitems"),
                                     gammu_id,
                                     self.phone_id,
                                     creator,
@@ -371,7 +372,7 @@ class SimModemWorker:
                                 dest,
                                 part["coding"],
                                 part["udh"],
-                                part["text"],
+                                encrypt_sms_text(part["text"], table="sentitems"),
                                 gammu_id,
                                 self.phone_id,
                                 part["seq_pos"],
@@ -496,7 +497,7 @@ class SimModemWorker:
                             str(msg.get("udh") or "").strip().upper()[:40],
                             str(msg.get("smsc") or "").replace("\x00", ""),
                             msg["class"],
-                            str(msg["text"]).replace("\x00", ""),
+                            encrypt_sms_text(str(msg["text"]).replace("\x00", ""), table="inbox"),
                             self.phone_id,
                         ),
                     )

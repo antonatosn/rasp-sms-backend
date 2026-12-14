@@ -8,6 +8,7 @@ from app.auth import (
     get_current_user,
     hash_password,
     verify_password,
+    verify_password_and_rehash,
 )
 from app.config import settings
 from app.db import get_conn
@@ -35,8 +36,21 @@ async def login(body: LoginRequest, response: Response):
             )
             user_row = await cur.fetchone()
 
-    if not user_row or not user_row["is_active"] or not verify_password(user_row["password_hash"], body.password):
+    if not user_row or not user_row["is_active"]:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+
+    ok, upgraded_hash = verify_password_and_rehash(user_row["password_hash"], body.password)
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+
+    if upgraded_hash:
+        async with get_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE app_user SET password_hash = %s WHERE id = %s",
+                    (upgraded_hash, user_row["id"]),
+                )
+                await conn.commit()
 
     token, expires = await create_session(user_row["id"])
     max_age = settings.session_ttl_hours * 3600

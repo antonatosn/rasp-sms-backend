@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     spool_base_dir: str = "/var/spool"
     agent_enrollment_token: str = ""
     notification_encryption_key: str = ""
+    sms_encryption_key: str = ""
     public_base_url: str = ""
 
 

@@ -17,6 +17,7 @@ from fastapi import WebSocket
 from app.db import get_conn
 from app.services.events import hub
 from app.services.notification_service import notification_service
+from app.services.sms_crypto import encrypt_sms_text
 from app.services.multipart import (
     decode_deliver_pdu,
     is_gsm7,
@@ -2754,7 +2755,7 @@ class Esp32Manager:
                         msg_obj["udh"],
                         msg_obj["smsc"],
                         msg_obj["class"],
-                        msg_obj["text"],
+                        encrypt_sms_text(msg_obj["text"], table="inbox"),
                         target_phone_id,
                     ),
                 )

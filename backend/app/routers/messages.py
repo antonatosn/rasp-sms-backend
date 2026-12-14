@@ -9,15 +9,14 @@ from app.auth import CurrentUser, get_current_user
 from app.db import get_conn
 from app.services.events import hub
 from app.services.multipart import (
-    SQL_SEARCH_FROM,
-    SQL_SEARCH_TO,
     assemble_inbox_rows,
     build_fuzzy_search_params,
     estimate_sms_parts,
     is_gsm7,
-    normalize_search_query,
+    score_text_search,
 )
 from app.services.send_service import queue_sms
+from app.services.sms_crypto import decrypt_sms_text_safe
 
 router = APIRouter(prefix="/api", tags=["messages"])
 
@@ -54,108 +53,145 @@ async def list_threads(
     if not user.can_access_sim(phone_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
 
-    q_norm, like_pat, threshold = build_fuzzy_search_params(q)
+    q_norm, _like_pat, threshold = build_fuzzy_search_params(q)
     async with get_conn() as conn:
         async with conn.cursor() as cur:
-            await cur.execute(
-                f"""
-                WITH raw_events AS (
+            if q_norm is None:
+                # Fast path: aggregate in SQL and decrypt only the single latest message per thread
+                await cur.execute(
+                    """
+                    WITH raw_events AS (
+                        SELECT
+                            i."SenderNumber" AS peer,
+                            i."TextDecoded" AS text,
+                            (i."ReceivingDateTime" AT TIME ZONE 'UTC') AS ts,
+                            'in'::text AS direction,
+                            (m.read_at IS NULL) AS unread,
+                            NULL::text AS out_status
+                        FROM inbox i
+                        JOIN inbox_meta m ON m.inbox_id = i."ID"
+                        WHERE i."RecipientID" = %s
+                          AND m.deleted_in_ui = false
+                          AND (i."TextDecoded" <> '' OR i."UDH" = '')
+                        UNION ALL
+                        SELECT
+                            o.destination AS peer,
+                            o.text_decoded AS text,
+                            o.queued_at AS ts,
+                            'out'::text AS direction,
+                            false AS unread,
+                            o.current_status AS out_status
+                        FROM outbound_message o
+                        WHERE o.phone_id = %s
+                          AND o.deleted_in_ui = false
+                    ),
+                    latest AS (
+                        SELECT DISTINCT ON (peer)
+                            peer,
+                            text AS last_text,
+                            ts AS last_at,
+                            direction AS last_direction,
+                            out_status AS last_status
+                        FROM raw_events
+                        ORDER BY peer, ts DESC
+                    ),
+                    counts AS (
+                        SELECT
+                            peer,
+                            count(*) AS message_count,
+                            count(*) FILTER (WHERE unread) AS unread_count
+                        FROM raw_events
+                        GROUP BY peer
+                    )
                     SELECT
-                        i."SenderNumber" AS peer,
-                        i."TextDecoded" AS text,
-                        (i."ReceivingDateTime" AT TIME ZONE 'UTC') AS ts,
-                        'in'::text AS direction,
-                        (m.read_at IS NULL) AS unread,
-                        NULL::text AS out_status,
-                        translate(upper(i."SenderNumber" || ' ' || i."TextDecoded"), '{SQL_SEARCH_FROM}', '{SQL_SEARCH_TO}') AS norm_combined
-                    FROM inbox i
-                    JOIN inbox_meta m ON m.inbox_id = i."ID"
-                    WHERE i."RecipientID" = %s
-                      AND m.deleted_in_ui = false
-                      AND (i."TextDecoded" <> '' OR i."UDH" = '')
-                    UNION ALL
-                    SELECT
-                        o.destination AS peer,
-                        o.text_decoded AS text,
-                        o.queued_at AS ts,
-                        'out'::text AS direction,
-                        false AS unread,
-                        o.current_status AS out_status,
-                        translate(upper(o.destination || ' ' || o.text_decoded), '{SQL_SEARCH_FROM}', '{SQL_SEARCH_TO}') AS norm_combined
-                    FROM outbound_message o
-                    WHERE o.phone_id = %s
-                      AND o.deleted_in_ui = false
-                ),
-                events AS (
-                    SELECT
-                        peer,
-                        text,
-                        ts,
-                        direction,
-                        unread,
-                        out_status,
-                        CASE
-                            WHEN %s::text IS NULL THEN true
-                            WHEN norm_combined LIKE %s THEN true
-                            ELSE false
-                        END AS is_exact,
-                        CASE
-                            WHEN %s::text IS NULL THEN 1.0
-                            WHEN norm_combined LIKE %s THEN 1.0
-                            ELSE word_similarity(%s::text, norm_combined)
-                        END AS sim_score
-                    FROM raw_events
-                    WHERE %s::text IS NULL
-                       OR norm_combined LIKE %s
-                       OR word_similarity(%s::text, norm_combined) >= %s
-                ),
-                latest AS (
-                    SELECT DISTINCT ON (peer)
-                        peer,
-                        text AS last_text,
-                        ts AS last_at,
-                        direction AS last_direction,
-                        out_status AS last_status,
-                        is_exact,
-                        sim_score
-                    FROM events
-                    ORDER BY peer, is_exact DESC, sim_score DESC, ts DESC
-                ),
-                counts AS (
-                    SELECT
-                        peer,
-                        count(*) AS message_count,
-                        count(*) FILTER (WHERE unread) AS unread_count
-                    FROM events
-                    GROUP BY peer
+                        l.peer,
+                        l.last_text,
+                        l.last_at,
+                        l.last_direction,
+                        l.last_status,
+                        c.message_count,
+                        c.unread_count
+                    FROM latest l
+                    JOIN counts c USING (peer)
+                    ORDER BY l.last_at DESC
+                    """,
+                    (phone_id, phone_id),
                 )
+                rows = await cur.fetchall()
+                for row in rows:
+                    tbl = "inbox" if row["last_direction"] == "in" else "outbound_message"
+                    row["last_text"] = decrypt_sms_text_safe(row.get("last_text"), table=tbl)
+                return rows
+
+            # Search path: decrypt messages in Python so encrypted bodies remain fully searchable
+            await cur.execute(
+                """
                 SELECT
-                    l.peer,
-                    l.last_text,
-                    l.last_at,
-                    l.last_direction,
-                    l.last_status,
-                    c.message_count,
-                    c.unread_count
-                FROM latest l
-                JOIN counts c USING (peer)
-                ORDER BY l.is_exact DESC, l.sim_score DESC, l.last_at DESC
+                    i."SenderNumber" AS peer,
+                    i."TextDecoded" AS text,
+                    (i."ReceivingDateTime" AT TIME ZONE 'UTC') AS ts,
+                    'in'::text AS direction,
+                    (m.read_at IS NULL) AS unread,
+                    NULL::text AS out_status
+                FROM inbox i
+                JOIN inbox_meta m ON m.inbox_id = i."ID"
+                WHERE i."RecipientID" = %s
+                  AND m.deleted_in_ui = false
+                  AND (i."TextDecoded" <> '' OR i."UDH" = '')
+                UNION ALL
+                SELECT
+                    o.destination AS peer,
+                    o.text_decoded AS text,
+                    o.queued_at AS ts,
+                    'out'::text AS direction,
+                    false AS unread,
+                    o.current_status AS out_status
+                FROM outbound_message o
+                WHERE o.phone_id = %s
+                  AND o.deleted_in_ui = false
                 """,
-                (
-                    phone_id,
-                    phone_id,
-                    q_norm,
-                    like_pat,
-                    q_norm,
-                    like_pat,
-                    q_norm,
-                    q_norm,
-                    like_pat,
-                    q_norm,
-                    threshold,
-                ),
+                (phone_id, phone_id),
             )
-            return await cur.fetchall()
+            raw_rows = await cur.fetchall()
+
+    threads: dict[str, dict[str, Any]] = {}
+    for r in raw_rows:
+        direction = r["direction"]
+        tbl = "inbox" if direction == "in" else "outbound_message"
+        plain = decrypt_sms_text_safe(r.get("text"), table=tbl)
+        peer = r["peer"]
+        matched, is_exact, sim_score = score_text_search(q_norm, threshold, f"{peer} {plain}")
+        if not matched:
+            continue
+        ts = r["ts"]
+        rank = (1 if is_exact else 0, sim_score, ts.timestamp() if ts else 0.0)
+        entry = threads.get(peer)
+        if entry is None:
+            threads[peer] = {
+                "peer": peer,
+                "last_text": plain,
+                "last_at": ts,
+                "last_direction": direction,
+                "last_status": r["out_status"],
+                "message_count": 1,
+                "unread_count": 1 if r["unread"] else 0,
+                "_rank": rank,
+            }
+        else:
+            entry["message_count"] += 1
+            if r["unread"]:
+                entry["unread_count"] += 1
+            if rank > entry["_rank"]:
+                entry["last_text"] = plain
+                entry["last_at"] = ts
+                entry["last_direction"] = direction
+                entry["last_status"] = r["out_status"]
+                entry["_rank"] = rank
+
+    ranked = sorted(threads.values(), key=lambda x: x["_rank"], reverse=True)
+    for item in ranked:
+        item.pop("_rank", None)
+    return ranked
 
 
 
@@ -242,6 +278,9 @@ async def get_thread_messages(
             )
             out_rows = await cur.fetchall()
 
+    for r in in_rows:
+        r["TextDecoded"] = decrypt_sms_text_safe(r.get("TextDecoded"), table="inbox")
+
     assembled_in = assemble_inbox_rows(in_rows)
     timeline: list[dict[str, Any]] = []
 
@@ -266,7 +305,7 @@ async def get_thread_messages(
         )
 
     for o in out_rows:
-        text_val = o["text_decoded"] or ""
+        text_val = decrypt_sms_text_safe(o.get("text_decoded"), table="outbound_message")
         timeline.append(
             {
                 "id": o["id"],
@@ -571,23 +610,8 @@ async def list_compliance_logs(
     if phone_id and not user.can_access_sim(phone_id):
         raise HTTPException(status_code=403, detail="Access denied for this SIM")
 
-    q_norm, like_pat, threshold = build_fuzzy_search_params(q)
-    async with get_conn() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                f"""
-                WITH base AS (
-                    SELECT
-                        o.*,
-                        translate(
-                            upper(o.destination || ' ' || o.text_decoded || ' ' || o.created_by_username || ' ' || o.current_status),
-                            '{SQL_SEARCH_FROM}',
-                            '{SQL_SEARCH_TO}'
-                        ) AS norm_combined
-                    FROM outbound_message o
-                    WHERE (%s OR o.phone_id = ANY(%s))
-                      AND (%s::text IS NULL OR o.phone_id = %s)
-                )
+    q_norm, _like_pat, threshold = build_fuzzy_search_params(q)
+    base_sql = """
                 SELECT
                     o.id,
                     o.gammu_id,
@@ -624,35 +648,42 @@ async def list_compliance_logs(
                         ),
                         '[]'::json
                     ) AS audit_trail
-                FROM base o
-                WHERE %s::text IS NULL
-                   OR o.norm_combined LIKE %s
-                   OR word_similarity(%s::text, o.norm_combined) >= %s
-                ORDER BY
-                    CASE WHEN %s::text IS NULL OR o.norm_combined LIKE %s THEN 1 ELSE 0 END DESC,
-                    CASE WHEN %s::text IS NULL OR o.norm_combined LIKE %s THEN 1.0 ELSE word_similarity(%s::text, o.norm_combined) END DESC,
-                    o.queued_at DESC,
-                    o.id DESC
-                LIMIT %s
-                """,
-                (
-                    user.is_admin,
-                    user.allowed_sims,
-                    phone_id,
-                    phone_id,
-                    q_norm,
-                    like_pat,
-                    q_norm,
-                    threshold,
-                    q_norm,
-                    like_pat,
-                    q_norm,
-                    like_pat,
-                    q_norm,
-                    limit,
-                ),
+                FROM outbound_message o
+                WHERE (%s OR o.phone_id = ANY(%s))
+                  AND (%s::text IS NULL OR o.phone_id = %s)
+                ORDER BY o.queued_at DESC, o.id DESC
+    """
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            if q_norm is None:
+                await cur.execute(
+                    base_sql + " LIMIT %s",
+                    (user.is_admin, user.allowed_sims, phone_id, phone_id, limit),
+                )
+                rows = await cur.fetchall()
+                for row in rows:
+                    row["text_decoded"] = decrypt_sms_text_safe(row.get("text_decoded"), table="outbound_message")
+                return rows
+
+            await cur.execute(
+                base_sql,
+                (user.is_admin, user.allowed_sims, phone_id, phone_id),
             )
-            return await cur.fetchall()
+            all_rows = await cur.fetchall()
+
+    matched_rows: list[tuple[tuple[int, float, float, int], dict[str, Any]]] = []
+    for row in all_rows:
+        plain = decrypt_sms_text_safe(row.get("text_decoded"), table="outbound_message")
+        hay = f"{row['destination']} {plain} {row['created_by_username']} {row['current_status']}"
+        matched, is_exact, sim_score = score_text_search(q_norm, threshold, hay)
+        if not matched:
+            continue
+        row["text_decoded"] = plain
+        ts = row["queued_at"].timestamp() if row.get("queued_at") else 0.0
+        matched_rows.append(((1 if is_exact else 0, sim_score, ts, int(row["id"])), row))
+
+    matched_rows.sort(key=lambda pair: pair[0], reverse=True)
+    return [row for _, row in matched_rows[:limit]]
 
 
 class SmsTemplatePayload(BaseModel):

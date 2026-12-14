@@ -29,6 +29,7 @@ from app.services.esp32_manager import (
 from app.services.events import hub
 from app.services.multipart import is_gsm7, split_multipart
 from app.services.notification_service import notification_service
+from app.services.sms_crypto import encrypt_sms_text
 
 logger = logging.getLogger("sms.agent_manager")
 
@@ -1347,7 +1348,7 @@ class AgentManager:
                     VALUES (%s, '', %s, %s, '', %s, %s, %s, %s, false)
                     RETURNING "ID"
                     """,
-                    (rx_dt, sender, coding, smsc, class_code, text, target_phone_id),
+                    (rx_dt, sender, coding, smsc, class_code, encrypt_sms_text(text, table="inbox"), target_phone_id),
                 )
                 new_row = await cur.fetchone()
                 inbox_id = int(new_row["ID"])

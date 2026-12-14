@@ -11,6 +11,7 @@ from typing import Any
 from app.config import settings
 from app.db import get_conn
 from app.services.multipart import assemble_inbox_rows, parse_udh
+from app.services.sms_crypto import decrypt_sms_text_safe
 from app.services.notification_service import notification_service
 
 logger = logging.getLogger("sms.forward")
@@ -84,6 +85,8 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
             rows = await cur.fetchall()
             if not rows:
                 return 0
+            for r in rows:
+                r["TextDecoded"] = decrypt_sms_text_safe(r.get("TextDecoded"), table="inbox")
 
             await cur.execute(
                 "SELECT phone_id, label, forward_enabled, forward_emails, forward_sender FROM sim"
