@@ -124,7 +124,7 @@ pip-audit -r requirements.txt
 ## Security
 
 - Automated **CodeQL** (`python` + `actions`), **Bandit SARIF**, **pip-audit**, **Dependency Review**, **OpenSSF Scorecard**, **Dependabot**, and **Secret Scanning** run continuously.
-- See [SECURITY.md](SECURITY.md) for private vulnerability reporting and release attestation verification.
+- See [SECURITY.md](SECURITY.md) for private vulnerability reporting and release attestation verification, and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and test requirements.
 
 ---
 
