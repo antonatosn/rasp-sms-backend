@@ -446,6 +446,30 @@ def _decode_bcd_address(raw: bytes, toa: int) -> str:
     return prefix + "".join(digits)
 
 
+def _decode_scts(scts_bytes: bytes) -> str:
+    """Decode 7-octet swapped-nibble BCD TP-SCTS into ISO-8601 string (or '' if invalid)."""
+    if len(scts_bytes) != 7:
+        return ""
+    vals: list[int] = []
+    for b in scts_bytes[:6]:
+        lo = b & 0x0F
+        hi = (b >> 4) & 0x0F
+        if lo > 9 or hi > 9:
+            return ""
+        vals.append(lo * 10 + hi)
+    yy, mo, dd, hh, mi, ss = vals
+    if not (1 <= mo <= 12 and 1 <= dd <= 31 and 0 <= hh <= 23 and 0 <= mi <= 59 and 0 <= ss <= 59):
+        return ""
+    tz_b = scts_bytes[6]
+    tz_lo = tz_b & 0x07
+    tz_hi = (tz_b >> 4) & 0x0F
+    quarters = (tz_lo * 10 + tz_hi) if (tz_lo <= 9 and tz_hi <= 9) else 0
+    off_min = quarters * 15 * (-1 if (tz_b & 0x08) else 1)
+    sign = "-" if off_min < 0 else "+"
+    ah, am = divmod(abs(off_min), 60)
+    return f"20{yy:02d}-{mo:02d}-{dd:02d}T{hh:02d}:{mi:02d}:{ss:02d}{sign}{ah:02d}:{am:02d}"
+
+
 def decode_deliver_pdu(pdu_hex: str) -> dict[str, Any] | None:
     """
     Decode a 3GPP TS 23.040 SMS-DELIVER PDU hex string.
@@ -504,6 +528,7 @@ def decode_deliver_pdu(pdu_hex: str) -> dict[str, Any] | None:
     idx += 1  # TP-PID
     dcs = raw[idx]
     idx += 1
+    sent_at = _decode_scts(raw[idx : idx + 7])
     idx += 7  # TP-SCTS
     udl = raw[idx]
     idx += 1
@@ -517,16 +542,27 @@ def decode_deliver_pdu(pdu_hex: str) -> dict[str, Any] | None:
             ud_skip_bytes = 1 + udhl
             udh_hex = ud[:ud_skip_bytes].hex().upper()
 
-    # Determine DCS coding & class (3GPP TS 23.038)
+    # Determine DCS coding & class (3GPP TS 23.038, incl. message-waiting 0xC0-0xEF)
+    dcs_high = dcs >> 4
     dcs_group = dcs & 0xF0
     class_code = (dcs & 0x03) if ((dcs & 0x10) and dcs_group in (0x00, 0x10, 0x20, 0x30, 0xF0)) else -1
-    if dcs_group == 0xF0:
+    if dcs_high <= 0x7:
+        alphabet = (dcs >> 2) & 0x03
+        is_8bit = alphabet == 1
+        is_ucs2 = alphabet == 2
+    elif dcs_high in (0xC, 0xD):
+        is_8bit = False
+        is_ucs2 = False
+    elif dcs_high == 0xE:
+        is_8bit = False
+        is_ucs2 = True
+    elif dcs_high == 0xF:
         is_8bit = bool(dcs & 0x04)
         is_ucs2 = False
     else:
-        alphabet = dcs & 0x0C
-        is_ucs2 = alphabet == 0x08
-        is_8bit = alphabet == 0x04
+        # 0x8-0xB reserved -> treat as GSM-7
+        is_8bit = False
+        is_ucs2 = False
 
     if is_ucs2:
         payload = ud[ud_skip_bytes : min(len(ud), udl)]
@@ -556,6 +592,7 @@ def decode_deliver_pdu(pdu_hex: str) -> dict[str, Any] | None:
         "udh": udh_hex,
         "coding": coding,
         "class_code": class_code,
+        "sent_at": sent_at,
     }
 
 

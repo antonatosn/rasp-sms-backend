@@ -1738,3 +1738,94 @@ def test_esp32_worker_process_incoming_deduplicates_by_source_event_id():
         assert not any("UPDATE phones" in s for s in sqls_2)
 
     asyncio.run(_run())
+
+
+def test_decode_deliver_pdu_mwi_dcs_and_scts():
+    from app.services.multipart import decode_deliver_pdu
+
+    # SMS-DELIVER with DCS=0xC8 (message waiting voicemail, GSM-7 — must NOT decode as UCS-2),
+    # SCTS = 26-12-14 18:10:05 +02:00 (swapped nibbles: 62 21 41 81 01 50 80), text = "hellohello"
+    pdu_mwi = (
+        "00"              # SMSC len 0
+        "04"              # SMS-DELIVER, no UDHI
+        "0A910396000000"  # OA: +3069000000
+        "00"              # PID
+        "C8"              # DCS: MWI discard, GSM-7
+        "62214181015080"  # SCTS: 2026-12-14T18:10:05+02:00
+        "0A"              # UDL = 10 septets
+        "E8329BFD4697D9EC37"  # "hellohello"
+    )
+    decoded = decode_deliver_pdu(pdu_mwi)
+    assert decoded is not None
+    assert decoded["coding"] == "Default_No_Compression"
+    assert decoded["text"] == "hellohello"
+    assert decoded["sent_at"] == "2026-12-14T18:10:05+02:00"
+
+    # Negative timezone offset in SCTS: 0x0A -> sign bit 3 set (0x08), quarters=20 -> -05:00
+    pdu_neg_tz = (
+        "00"
+        "04"
+        "0A910396000000"
+        "00"
+        "00"
+        "6221412100000A"  # 2026-12-14T12:00:00-05:00 (0x0A: lo&7=2, hi=0 -> 20 quarters? wait: lo=2, hi=0 -> 2*10+0=20 quarters = 300m = -05:00)
+        "0A"
+        "E8329BFD4697D9EC37"
+    )
+    decoded_neg = decode_deliver_pdu(pdu_neg_tz)
+    assert decoded_neg is not None
+    assert decoded_neg["sent_at"] == "2026-12-14T12:00:00-05:00"
+
+
+def test_esp32_undecodable_sms_modem_event_and_sent_at():
+    async def _run():
+        mgr = Esp32Manager()
+        worker = MagicMock()
+        worker.wake_event = MagicMock()
+        worker.append_at_log = MagicMock()
+        worker._process_incoming_messages = AsyncMock()
+        sess = mgr.get_or_create_session("tcall-2", "6936600865")
+
+        with patch.dict(mm.modem_manager.workers, {"6936600865": worker}, clear=False):
+            # L6: sms_undecodable returns ok=True so ESP32 deletes corrupted slot
+            res_u = await mgr.handle_node_event(
+                "tcall-2",
+                {
+                    "type": "sms_undecodable",
+                    "event_id": "sms-deadbeef00000000deadbeef00000000",
+                    "sim_index": 4,
+                    "raw_pdu": "ABCD",
+                    "reason": "pdu_too_short",
+                },
+            )
+            assert res_u == {"ok": True, "logged": True}
+
+            # H3/M1: modem_event updates cpin and returns ok=True
+            res_m = await mgr.handle_node_event(
+                "tcall-2",
+                {
+                    "type": "modem_event",
+                    "event": "cpin_changed",
+                    "detail": "SIM PIN",
+                    "cpin": "SIM PIN",
+                },
+            )
+            assert res_m == {"ok": True}
+            assert sess.cpin == "SIM PIN"
+
+            # L7: sent_at ISO timestamp from SCTS is stored as naive UTC dt
+            res_s = await mgr.handle_node_event(
+                "tcall-2",
+                {
+                    "type": "sms_received",
+                    "event_id": "sms-11112222333344445555666677778888",
+                    "sender": "+3069000000",
+                    "text": "Delayed SMS",
+                    "sent_at": "2026-12-14T18:10:05+02:00",
+                },
+            )
+            assert res_s == {"ok": True}
+            pushed = worker._process_incoming_messages.await_args.args[0][0]
+            assert pushed["dt"] == datetime(2026, 12, 14, 16, 10, 5)
+
+    asyncio.run(_run())

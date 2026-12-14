@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import logging
@@ -2251,6 +2251,39 @@ class Esp32Manager:
             res = await self._handle_sms_received(sess, data, modem_manager)
             return res if isinstance(res, dict) else {"ok": True}
 
+        if ev_type == "sms_undecodable":
+            raw_pdu = str(data.get("raw_pdu") or "").strip()[:512]
+            reason = str(data.get("reason") or "decode_failed").strip()[:120]
+            sim_index = data.get("sim_index")
+            safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
+            logger.warning(
+                "ESP32 %s reported undecodable SMS slot=%s reason=%s pdu=%s",
+                safe_id,
+                sim_index,
+                reason,
+                raw_pdu,
+            )
+            if sess.phone_id:
+                self._wake_bound_worker(
+                    sess.phone_id,
+                    f"[ESP32:{node_id}] Undecodable SMS slot={sim_index} ({reason}) raw_pdu={raw_pdu}",
+                )
+            return {"ok": True, "logged": True}
+
+        if ev_type == "modem_event":
+            ev_name = str(data.get("event") or "modem_event").strip()[:64]
+            detail = str(data.get("detail") or "").strip()[:240]
+            if data.get("cpin"):
+                sess.cpin = str(data["cpin"]).strip()[:32]
+            safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
+            logger.warning("ESP32 %s modem_event '%s': %s", safe_id, ev_name, detail)
+            if sess.phone_id:
+                self._wake_bound_worker(
+                    sess.phone_id,
+                    f"[ESP32:{node_id}] {ev_name}: {detail}",
+                )
+            return {"ok": True}
+
         if ev_type == "delivery_report":
             await self._handle_delivery_report(sess, data, modem_manager)
             return {"ok": True}
@@ -2720,10 +2753,27 @@ class Esp32Manager:
 
         self.notify_incoming_sms(sess.phone_id, sender, text)
 
+        now_utc = datetime.now(timezone.utc)
+        msg_dt = now_utc.replace(tzinfo=None)
+        raw_sent_at = str(
+            (decoded_pdu.get("sent_at") if decoded_pdu else "") or data.get("sent_at") or ""
+        ).strip()
+        if raw_sent_at:
+            try:
+                parsed = datetime.fromisoformat(raw_sent_at.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    parsed_utc = parsed.astimezone(timezone.utc)
+                else:
+                    parsed_utc = parsed.replace(tzinfo=timezone.utc)
+                if 2020 <= parsed_utc.year <= 2099 and parsed_utc <= now_utc + timedelta(hours=24):
+                    msg_dt = parsed_utc.replace(tzinfo=None)
+            except ValueError:
+                pass
+
         msg_obj = {
             "sender": sender,
             "text": text,
-            "dt": datetime.now(timezone.utc).replace(tzinfo=None),
+            "dt": msg_dt,
             "coding": coding,
             "udh": udh,
             "smsc": smsc,
