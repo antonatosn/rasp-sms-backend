@@ -480,7 +480,9 @@ async def api_esp32_websocket(ws: WebSocket):
                 res = await esp32_manager.handle_node_event(node_id, msg)
             except Exception as ev_exc:
                 safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
-                logger.warning("ESP32 %s event '%s' failed: %s", safe_id, msg_type, ev_exc)
+                safe_type = str(msg_type or "").replace("\r", "").replace("\n", "")[:64]
+                safe_err = str(ev_exc).replace("\r", "").replace("\n", "")[:300]
+                logger.warning("ESP32 %s event '%s' failed: %s", safe_id, safe_type, safe_err)
                 ack_err: dict[str, Any] = {"type": "ack", "ok": False, "error": str(ev_exc)}
                 if event_id is not None:
                     ack_err["event_id"] = event_id
@@ -496,7 +498,8 @@ async def api_esp32_websocket(ws: WebSocket):
         pass
     except Exception as exc:
         safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
-        logger.warning("ESP32 WebSocket closed unexpectedly for %s: %s", safe_id, exc)
+        safe_exc = str(exc).replace("\r", "").replace("\n", "")[:300]
+        logger.warning("ESP32 WebSocket closed unexpectedly for %s: %s", safe_id, safe_exc)
     finally:
         if node_id:
             await esp32_manager.detach_websocket(node_id, ws)

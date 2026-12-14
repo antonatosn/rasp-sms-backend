@@ -161,5 +161,7 @@ def raise_safe_http_error(
     log: logging.Logger | None = None,
 ) -> None:
     """Log the internal exception server-side and raise a sanitized HTTPException to the client."""
-    (log or logger).warning("%s: %s", public_message, sanitize_log_value(exc, 300))
+    safe_pub = str(public_message or "").replace("\r", "").replace("\n", "")[:300]
+    safe_exc = sanitize_log_value(exc, 300).replace("\r", "").replace("\n", "")
+    (log or logger).warning("%s: %s", safe_pub, safe_exc)
     raise HTTPException(status_code=status_code, detail=public_message) from exc
