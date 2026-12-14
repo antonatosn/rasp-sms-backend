@@ -313,3 +313,262 @@ def test_login_lockout_ssrf_csrf_and_log_redaction():
     flt.filter(rec)
     assert "SUPERSECRET123" not in rec.getMessage()
     assert "token=REDACTED" in rec.getMessage()
+
+
+def test_ensure_initial_admin_requires_explicit_password():
+    from contextlib import asynccontextmanager
+    from app.auth import ensure_initial_admin
+
+    async def _run():
+        # 1. Empty DB + blank password -> fail closed
+        cur1 = MagicMock()
+        cur1.execute = AsyncMock()
+        cur1.fetchone = AsyncMock(side_effect=[None, None])
+        conn1 = MagicMock()
+        conn1.commit = AsyncMock()
+        conn1.cursor = lambda: AsyncMock(
+            __aenter__=AsyncMock(return_value=cur1), __aexit__=AsyncMock(return_value=False)
+        )
+
+        @asynccontextmanager
+        async def _cm1():
+            yield conn1
+
+        with patch("app.auth.get_conn", _cm1), patch.object(settings, "initial_admin_password", ""):
+            with pytest.raises(RuntimeError, match="INITIAL_ADMIN_PASSWORD"):
+                await ensure_initial_admin()
+            assert conn1.commit.await_count == 0
+
+        # 2. Existing admin + blank password -> succeeds without bootstrap
+        cur2 = MagicMock()
+        cur2.execute = AsyncMock()
+        cur2.fetchone = AsyncMock(side_effect=[None, {"id": 1}])
+        conn2 = MagicMock()
+        conn2.commit = AsyncMock()
+        conn2.cursor = lambda: AsyncMock(
+            __aenter__=AsyncMock(return_value=cur2), __aexit__=AsyncMock(return_value=False)
+        )
+
+        @asynccontextmanager
+        async def _cm2():
+            yield conn2
+
+        with patch("app.auth.get_conn", _cm2), patch.object(settings, "initial_admin_password", ""):
+            await ensure_initial_admin()
+            assert conn2.commit.await_count == 0
+
+        # 3. Empty DB + configured password -> creates Argon2id admin
+        cur3 = MagicMock()
+        cur3.execute = AsyncMock()
+        cur3.fetchone = AsyncMock(return_value=None)
+        conn3 = MagicMock()
+        conn3.commit = AsyncMock()
+        conn3.cursor = lambda: AsyncMock(
+            __aenter__=AsyncMock(return_value=cur3), __aexit__=AsyncMock(return_value=False)
+        )
+
+        @asynccontextmanager
+        async def _cm3():
+            yield conn3
+
+        with (
+            patch("app.auth.get_conn", _cm3),
+            patch.object(settings, "initial_admin_password", "StrongBootstrap#2026"),
+        ):
+            await ensure_initial_admin()
+            assert conn3.commit.await_count == 1
+
+    asyncio.run(_run())
+
+
+def test_mfa_endpoints_audit_log_and_admin_reset():
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.auth import CurrentUser, get_current_user, record_login_failure, require_admin, reset_login_lockouts
+    from app.routers import auth as auth_router
+    from app.routers import system as system_router
+    from app.routers import users as users_router
+    from app.services import audit_service
+    from app.services.totp_service import clear_totp_replay_guard, compute_totp
+
+    clear_totp_replay_guard(1)
+    reset_login_lockouts()
+
+    # In-memory simulated app_user state for user id=1
+    pw_plain = "AdminSuperPass#2026"
+    state = {
+        "id": 1,
+        "username": "admin",
+        "password_hash": hash_password(pw_plain),
+        "role": "admin",
+        "is_active": True,
+        "totp_enabled": False,
+        "totp_secret_enc": "",
+        "totp_pending_secret_enc": "",
+        "totp_backup_hashes": [],
+    }
+    audit_rows: list[dict] = []
+
+    class _FakeCur:
+        def __init__(self):
+            self._one = None
+            self._all: list = []
+
+        async def execute(self, sql: str, params=None):
+            s = " ".join(sql.split()).lower()
+            p = params or ()
+            if "from app_user where username" in s:
+                self._one = dict(state) if p and p[0] == state["username"] else None
+            elif "select id, username from app_user where id" in s:
+                self._one = {"id": state["id"], "username": state["username"]} if p and p[0] == state["id"] else None
+            elif "from app_user where id" in s:
+                if "totp_pending_secret_enc" in s:
+                    self._one = {"pending": state["totp_pending_secret_enc"]}
+                else:
+                    self._one = dict(state)
+            elif "update app_user set totp_pending_secret_enc" in s:
+                state["totp_pending_secret_enc"] = p[0]
+            elif "set totp_secret_enc = %s" in s:
+                state["totp_secret_enc"] = p[0]
+                state["totp_pending_secret_enc"] = ""
+                state["totp_enabled"] = True
+                import json as _json
+
+                state["totp_backup_hashes"] = _json.loads(p[1])
+            elif "set totp_enabled = false" in s:
+                state["totp_enabled"] = False
+                state["totp_secret_enc"] = ""
+                state["totp_pending_secret_enc"] = ""
+                state["totp_backup_hashes"] = []
+            elif "set totp_backup_hashes = %s::jsonb" in s:
+                import json as _json
+
+                state["totp_backup_hashes"] = _json.loads(p[0])
+            elif "insert into security_audit_log" in s:
+                audit_rows.append(
+                    {
+                        "id": len(audit_rows) + 1,
+                        "created_at": datetime.now(timezone.utc),
+                        "event_type": p[0],
+                        "severity": p[1],
+                        "actor_user_id": p[2],
+                        "actor_username": p[3],
+                        "client_ip": p[4],
+                        "target": p[5],
+                        "detail": p[6],
+                        "meta": {},
+                    }
+                )
+            elif "from security_audit_log" in s:
+                self._all = list(reversed(audit_rows))
+            elif "from sim order by" in s:
+                self._all = [{"phone_id": "1000000001"}]
+            else:
+                self._one = None
+                self._all = []
+
+        async def fetchone(self):
+            return self._one
+
+        async def fetchall(self):
+            return self._all
+
+    @asynccontextmanager
+    async def _fake_conn():
+        conn = MagicMock()
+        conn.commit = AsyncMock()
+        conn.cursor = lambda: AsyncMock(
+            __aenter__=AsyncMock(return_value=_FakeCur()),
+            __aexit__=AsyncMock(return_value=False),
+        )
+        yield conn
+
+    # Test extract_client_ip branches
+    assert audit_service.extract_client_ip(None) == ""
+    assert (
+        audit_service.extract_client_ip(SimpleNamespace(headers={"x-forwarded-for": "1.2.3.4, 10.0.0.1"}, client=None))
+        == "1.2.3.4"
+    )
+    assert audit_service.extract_client_ip(SimpleNamespace(headers={"x-real-ip": "5.6.7.8"}, client=None)) == "5.6.7.8"
+    assert audit_service.extract_client_ip(SimpleNamespace(headers={}, client=None)) == ""
+
+    test_app = FastAPI()
+    test_app.include_router(auth_router.router)
+    test_app.include_router(users_router.router)
+    test_app.include_router(system_router.router)
+    admin_user = CurrentUser(id=1, username="admin", role="admin", allowed_sims=["1000000001"], totp_enabled=False)
+    test_app.dependency_overrides[get_current_user] = lambda: admin_user
+    test_app.dependency_overrides[require_admin] = lambda: admin_user
+    tc = TestClient(test_app)
+
+    with (
+        patch("app.routers.auth.get_conn", _fake_conn),
+        patch("app.routers.users.get_conn", _fake_conn),
+        patch("app.auth.get_conn", _fake_conn),
+        patch("app.services.audit_service.get_conn", _fake_conn),
+        patch("app.routers.auth.create_session", AsyncMock(return_value=("tok123", datetime.now(timezone.utc)))),
+        patch("app.routers.auth.revoke_other_sessions", AsyncMock(return_value=1)),
+        patch("app.routers.users.revoke_other_sessions", AsyncMock(return_value=2)),
+        patch("app.services.notification_service.notification_service.emit_event", AsyncMock()),
+    ):
+        # 1. MFA status initially disabled
+        st0 = tc.get("/api/auth/mfa/status")
+        assert st0.status_code == 200 and st0.json() == {"enabled": False, "backup_codes_remaining": 0}
+
+        # Enable before setup fails cleanly
+        assert tc.post("/api/auth/mfa/enable", json={"code": "123456"}).status_code == 400
+
+        # 2. Setup + enable MFA
+        setup_res = tc.post("/api/auth/mfa/setup")
+        assert setup_res.status_code == 200
+        secret = setup_res.json()["secret"]
+        assert tc.post("/api/auth/mfa/enable", json={"code": "000000"}).status_code == 400
+
+        valid_code = compute_totp(secret)
+        en_res = tc.post("/api/auth/mfa/enable", json={"code": valid_code})
+        assert en_res.status_code == 200
+        backups = en_res.json()["backup_codes"]
+        assert len(backups) == 8
+
+        st1 = tc.get("/api/auth/mfa/status")
+        assert st1.status_code == 200 and st1.json() == {"enabled": True, "backup_codes_remaining": 8}
+
+        # 3. Login with MFA enabled: no code -> 200 mfa_required; wrong code -> 401; backup code -> 200
+        r_prompt = tc.post("/api/auth/login", json={"username": "admin", "password": pw_plain})
+        assert r_prompt.status_code == 200 and r_prompt.json()["mfa_required"] is True
+
+        r_bad_mfa = tc.post("/api/auth/login", json={"username": "admin", "password": pw_plain, "totp_code": "000000"})
+        assert r_bad_mfa.status_code == 401
+
+        r_backup = tc.post("/api/auth/login", json={"username": "admin", "password": pw_plain, "totp_code": backups[0]})
+        assert r_backup.status_code == 200
+        assert len(state["totp_backup_hashes"]) == 7
+
+        # 4. Login lockout returns 429
+        for _ in range(5):
+            record_login_failure("locked_user")
+        r_lock = tc.post("/api/auth/login", json={"username": "locked_user", "password": "any"})
+        assert r_lock.status_code == 429
+        reset_login_lockouts()
+
+        # 5. Disable MFA (wrong pw -> 400, wrong code -> 400, valid backup -> 200, already disabled -> 200)
+        assert tc.post("/api/auth/mfa/disable", json={"current_password": "wrong", "code": backups[1]}).status_code == 400
+        assert tc.post("/api/auth/mfa/disable", json={"current_password": pw_plain, "code": "000000"}).status_code == 400
+        r_dis = tc.post("/api/auth/mfa/disable", json={"current_password": pw_plain, "code": backups[1]})
+        assert r_dis.status_code == 200 and r_dis.json()["enabled"] is False
+        r_dis2 = tc.post("/api/auth/mfa/disable", json={"current_password": pw_plain, "code": "000000"})
+        assert r_dis2.status_code == 200 and r_dis2.json()["enabled"] is False
+
+        # 6. Admin reset MFA endpoint (404 + 200)
+        assert tc.post("/api/users/999/reset-mfa").status_code == 404
+        r_rst = tc.post("/api/users/1/reset-mfa")
+        assert r_rst.status_code == 200 and r_rst.json()["username"] == "admin"
+
+        # 7. Security audit log endpoint
+        r_aud = tc.get("/api/system/security-audit?limit=50")
+        assert r_aud.status_code == 200
+        assert len(r_aud.json()["items"]) >= 4

@@ -44,7 +44,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://smsapp:testpassword@127.0.0.1:5432/sms
       INITIAL_ADMIN_USER: admin
-      INITIAL_ADMIN_PASSWORD: admin1234
+      INITIAL_ADMIN_PASSWORD: ci-admin-pass-2026!
       DISABLE_MODEM_WORKERS: "1"
 
     steps:
@@ -120,12 +120,22 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
-      - name: Finalize SBOM and SHA256SUMS
+      - name: Generate CycloneDX Software Bill of Materials (SBOM)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/sbom.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Finalize SBOMs and SHA256SUMS
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           mv dist/sbom.spdx.json "dist/rasp-sms-backend_${TAG}.spdx.json"
+          mv dist/sbom.cdx.json "dist/rasp-sms-backend_${TAG}.cdx.json"
           (cd dist && sha256sum rasp-sms-backend* > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 

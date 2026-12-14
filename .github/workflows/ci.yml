@@ -37,7 +37,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://smsapp:testpassword@127.0.0.1:5432/sms
       INITIAL_ADMIN_USER: admin
-      INITIAL_ADMIN_PASSWORD: admin1234
+      INITIAL_ADMIN_PASSWORD: ci-admin-pass-2026!
       DISABLE_MODEM_WORKERS: "1"
 
     steps:

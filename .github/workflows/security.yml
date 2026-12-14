@@ -106,3 +106,31 @@ jobs:
         with:
           sarif_file: scorecard.sarif
           category: scorecard
+
+  cyclonedx-sbom:
+    name: Generate CycloneDX SBOM
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate CycloneDX Software Bill of Materials (SBOM)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: rasp-sms-backend.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rasp-sms-backend-cyclonedx-sbom
+          path: rasp-sms-backend.cdx.json
+          retention-days: 30

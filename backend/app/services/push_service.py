@@ -203,7 +203,10 @@ async def send_webpush_notification(
     vapid: dict[str, str],
 ) -> int:
     """Encrypt and POST a Web Push notification to a browser push endpoint."""
-    safe_endpoint = validate_external_url(endpoint, allow_private=False, require_https=True)
+    try:
+        safe_endpoint = validate_external_url(endpoint, allow_private=False, require_https=True)
+    except ValueError as exc:
+        raise ValueError(f"Invalid push subscription endpoint: {exc}") from exc
 
     plaintext = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     body = encrypt_webpush_aes128gcm(plaintext, p256dh, auth)

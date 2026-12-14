@@ -6,7 +6,7 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://smsapp:smsapp@127.0.0.1:5432/sms"
     initial_admin_user: str = "admin"
-    initial_admin_password: str = "admin1234"
+    initial_admin_password: str = ""
     session_cookie_name: str = "sms_session"
     session_ttl_hours: int = 24 * 14
     smtp_host: str = "127.0.0.1"

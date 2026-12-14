@@ -478,7 +478,10 @@ def test_routers_auth_users_sims_messages_and_health():
                 async def _fake_auth_conn():
                     yield mock_conn
 
-                with patch("app.auth.get_conn", _fake_auth_conn):
+                with (
+                    patch("app.auth.get_conn", _fake_auth_conn),
+                    patch.object(settings, "initial_admin_password", "BootstrapAdmin#2026"),
+                ):
                     await ensure_initial_admin()
                     assert mock_conn.commit.called
 
