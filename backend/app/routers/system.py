@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from app.auth import CurrentUser, require_admin
 from app.db import get_conn
 from app.services.agent_manager import agent_manager
+from app.services.audit_service import extract_client_ip, list_security_events, record_security_event
 from app.services.esp32_manager import esp32_manager
 from app.services.modem_manager import modem_manager
 from app.services.system_manager import (
@@ -168,7 +169,11 @@ async def create_sim(body: CreateSimRequest, request: Request, _: CurrentUser = 
 
 
 @router.delete("/sims/{phone_id}")
-async def delete_sim(phone_id: str, _: CurrentUser = Depends(require_admin)):
+async def delete_sim(
+    phone_id: str,
+    request: Request,
+    admin: CurrentUser = Depends(require_admin),
+):
     async with get_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute("SELECT * FROM sim WHERE phone_id = %s", (phone_id,))
@@ -193,6 +198,16 @@ async def delete_sim(phone_id: str, _: CurrentUser = Depends(require_admin)):
         if sess.phone_id == phone_id:
             sess.phone_id = None
 
+    await record_security_event(
+        "sim_deleted",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=phone_id,
+        detail=f"Deleted SIM profile '{phone_id}'",
+        alert_event="security.admin_action",
+    )
     return {"ok": True, "deleted_phone_id": phone_id}
 
 
@@ -292,3 +307,11 @@ async def read_logs(
         return await get_system_logs(source=source, lines=lines)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/security-audit")
+async def read_security_audit(
+    limit: int = Query(100, ge=1, le=500),
+    _: CurrentUser = Depends(require_admin),
+):
+    return {"items": await list_security_events(limit=limit)}

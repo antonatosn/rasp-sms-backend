@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.auth import CurrentUser, get_current_user
 from app.db import get_conn
+from app.services.notification_crypto import validate_external_url
 from app.services.push_service import (
     ensure_push_tables,
     get_or_create_vapid_keys,
@@ -52,6 +53,14 @@ async def subscribe_push(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    try:
+        safe_endpoint = validate_external_url(
+            body.endpoint.strip(),
+            allow_private=False,
+            require_https=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     ua = (body.user_agent or request.headers.get("user-agent") or "")[:500]
     async with get_conn() as conn:
         async with conn.cursor() as cur:
@@ -69,7 +78,7 @@ async def subscribe_push(
                     updated_at = NOW()
                 RETURNING id
                 """,
-                (user.id, body.endpoint.strip(), body.p256dh.strip(), body.auth.strip(), ua),
+                (user.id, safe_endpoint, body.p256dh.strip(), body.auth.strip(), ua),
             )
             row = await cur.fetchone()
             await conn.commit()

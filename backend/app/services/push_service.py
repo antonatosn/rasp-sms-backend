@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 import httpx
 
 from app.db import get_conn
+from app.services.notification_crypto import validate_external_url
 from app.services.sms_crypto import decrypt_sms_text_safe
 
 logger = logging.getLogger("sms.push")
@@ -202,14 +203,12 @@ async def send_webpush_notification(
     vapid: dict[str, str],
 ) -> int:
     """Encrypt and POST a Web Push notification to a browser push endpoint."""
-    parsed = urlparse(endpoint)
-    if parsed.scheme not in ("https", "http") or not parsed.netloc:
-        raise ValueError("Invalid push subscription endpoint URL")
+    safe_endpoint = validate_external_url(endpoint, allow_private=False, require_https=True)
 
     plaintext = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     body = encrypt_webpush_aes128gcm(plaintext, p256dh, auth)
     auth_header = create_vapid_auth_header(
-        endpoint=endpoint,
+        endpoint=safe_endpoint,
         public_key_b64=vapid["public_key"],
         private_key_b64=vapid["private_key"],
         subject=vapid.get("subject") or DEFAULT_VAPID_SUBJECT,
@@ -221,8 +220,8 @@ async def send_webpush_notification(
         "Urgency": "high",
         "Authorization": auth_header,
     }
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        resp = await client.post(endpoint, content=body, headers=headers)
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        resp = await client.post(safe_endpoint, content=body, headers=headers)
         return resp.status_code
 
 

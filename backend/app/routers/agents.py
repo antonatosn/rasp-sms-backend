@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import CurrentUser, require_admin
 from app.services.agent_manager import agent_manager
+from app.services.audit_service import extract_client_ip, raise_safe_http_error, record_security_event
 
 logger = logging.getLogger("sms.agents_router")
 
@@ -137,20 +138,45 @@ async def api_rotate_agent_key(
     agent_id: str,
     request: Request,
     body: RotateAgentKeyBody | None = None,
-    _: CurrentUser = Depends(require_admin),
+    admin: CurrentUser = Depends(require_admin),
 ):
     origin = _infer_origin(request, body.server_origin if body else None)
     try:
-        return await agent_manager.rotate_agent_key(agent_id=agent_id, server_origin=origin)
+        res = await agent_manager.rotate_agent_key(agent_id=agent_id, server_origin=origin)
+        await record_security_event(
+            "agent_key_rotated",
+            severity="warn",
+            actor_user_id=admin.id,
+            actor_username=admin.username,
+            client_ip=extract_client_ip(request),
+            target=agent_id,
+            detail=f"Rotated API key for Go Agent '{agent_id}'",
+            alert_event="security.admin_action",
+        )
+        return res
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found") from exc
 
 
 @router.delete("/{agent_id}")
-async def api_delete_agent(agent_id: str, _: CurrentUser = Depends(require_admin)):
+async def api_delete_agent(
+    agent_id: str,
+    request: Request,
+    admin: CurrentUser = Depends(require_admin),
+):
     deleted = await agent_manager.delete_agent(agent_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+    await record_security_event(
+        "agent_deleted",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=agent_id,
+        detail=f"Deleted Go Agent '{agent_id}'",
+        alert_event="security.admin_action",
+    )
     return {"ok": True, "deleted": agent_id}
 
 
@@ -159,7 +185,7 @@ async def api_scan_agent(agent_id: str, _: CurrentUser = Depends(require_admin))
     try:
         return await agent_manager.scan_agent(agent_id)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise_safe_http_error(exc, f"Failed to scan agent '{agent_id}'", status_code=503, log=logger)
 
 
 @router.post("/{agent_id}/modems/{modem_key}/command")

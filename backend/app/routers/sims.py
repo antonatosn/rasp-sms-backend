@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from app.auth import CurrentUser, get_current_user, require_admin
 from app.db import get_conn
 from app.services.agent_manager import parse_agent_uri
+from app.services.audit_service import raise_safe_http_error
 from app.services.forward_service import send_test_forward_email
 from app.services.modem_manager import modem_manager
 from app.services.system_manager import get_sim_service_status
@@ -199,35 +200,35 @@ async def list_sims(user: CurrentUser = Depends(get_current_user)):
 
 
 @router.post("/{phone_id}/flush-sim")
-async def flush_sim_storage(phone_id: str, user: CurrentUser = Depends(get_current_user)):
-    if not user.can_access_sim(phone_id):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+async def flush_sim_storage(phone_id: str, _: CurrentUser = Depends(require_admin)):
     try:
         res = await modem_manager.flush_sim_buffer(phone_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to flush SIM storage: {exc}") from exc
+        raise_safe_http_error(exc, "Failed to flush SIM storage", status_code=400)
     return {"ok": True, **res}
 
 
 @router.post("/{phone_id}/reinit")
-async def reinitialize_sim_modem(phone_id: str, user: CurrentUser = Depends(get_current_user)):
-    if not user.can_access_sim(phone_id):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+async def reinitialize_sim_modem(phone_id: str, _: CurrentUser = Depends(require_admin)):
     try:
         st = await modem_manager.reinitialize_modem(phone_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to re-initialize modem: {exc}") from exc
+        raise_safe_http_error(exc, "Failed to re-initialize modem", status_code=400)
     return {"ok": True, "status": st}
 
 
 @router.post("/{phone_id}/hard-reset")
-async def hard_reset_sim_modem(phone_id: str, user: CurrentUser = Depends(get_current_user)):
-    if not user.can_access_sim(phone_id):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
+async def hard_reset_sim_modem(phone_id: str, _: CurrentUser = Depends(require_admin)):
     try:
         res = await modem_manager.hard_reset_modem(phone_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to hard-reset modem: {exc}") from exc
+        raise_safe_http_error(exc, "Failed to hard-reset modem", status_code=400)
     return {"ok": True, **res}
 
 

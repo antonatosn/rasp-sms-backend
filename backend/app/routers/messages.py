@@ -5,7 +5,7 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app.auth import CurrentUser, get_current_user
+from app.auth import CurrentUser, get_current_user, require_admin
 from app.db import get_conn
 from app.services.events import hub
 from app.services.multipart import (
@@ -751,7 +751,7 @@ async def list_sms_templates(
 @router.post("/sms-templates", status_code=status.HTTP_201_CREATED)
 async def create_sms_template(
     body: SmsTemplatePayload,
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_admin),
 ):
     if not body.label.strip() or not body.body.strip():
         raise HTTPException(
@@ -788,7 +788,7 @@ async def create_sms_template(
 async def update_sms_template(
     template_id: int,
     body: SmsTemplatePayload,
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_admin),
 ):
     if not body.label.strip() or not body.body.strip():
         raise HTTPException(
@@ -833,7 +833,7 @@ async def update_sms_template(
 @router.delete("/sms-templates/{template_id}")
 async def delete_sms_template(
     template_id: int,
-    _: CurrentUser = Depends(get_current_user),
+    _: CurrentUser = Depends(require_admin),
 ):
     async with get_conn() as conn:
         async with conn.cursor() as cur:

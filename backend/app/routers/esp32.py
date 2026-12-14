@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import secrets
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from pydantic import BaseModel, Field
 
 from app.auth import CurrentUser, require_admin
+from app.services.audit_service import extract_client_ip, raise_safe_http_error, record_security_event
 from app.services.esp32_manager import esp32_manager
 
 logger = logging.getLogger("sms.esp32_router")
@@ -136,14 +138,24 @@ async def api_rotate_esp32_node_key(
     node_id: str,
     request: Request,
     body: RotateKeyBody | None = None,
-    _: CurrentUser = Depends(require_admin),
+    admin: CurrentUser = Depends(require_admin),
 ):
     origin = _infer_origin(request, body.server_origin if body else None)
     try:
         res = await esp32_manager.rotate_node_key(node_id=node_id, server_origin=origin)
+        await record_security_event(
+            "esp32_key_rotated",
+            severity="warn",
+            actor_user_id=admin.id,
+            actor_username=admin.username,
+            client_ip=extract_client_ip(request),
+            target=node_id,
+            detail=f"Rotated API key for ESP32 node '{node_id}'",
+            alert_event="security.admin_action",
+        )
         return {"ok": True, **res}
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=404, detail=f"ESP32 node '{node_id}' not found") from exc
 
 
 @router.patch("/nodes/{node_id}")
@@ -194,12 +206,23 @@ async def api_discover_esp32_phone_number(
 @router.delete("/nodes/{node_id}")
 async def api_delete_esp32_node(
     node_id: str,
+    request: Request,
     delete_sim: bool = Query(default=False),
-    _: CurrentUser = Depends(require_admin),
+    admin: CurrentUser = Depends(require_admin),
 ):
     deleted = await esp32_manager.delete_node(node_id, delete_sim=delete_sim)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"ESP32 node '{node_id}' not found")
+    await record_security_event(
+        "esp32_node_deleted",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=node_id,
+        detail=f"Deleted ESP32 node '{node_id}' (delete_sim={delete_sim})",
+        alert_event="security.admin_action",
+    )
     return {"ok": True, "node_id": node_id, "deleted": node_id, "delete_sim": delete_sim}
 
 
@@ -295,6 +318,7 @@ async def api_upload_esp32_ota_bin(
         raise HTTPException(status_code=400, detail="Firmware file exceeds 4MB ESP32 flash limit")
 
     token = secrets.token_urlsafe(24)
+    sha256_hex = hashlib.sha256(data).hexdigest()
     _ota_blobs[token] = (time.monotonic(), data, filename)
 
     origin = _infer_origin(request)
@@ -303,7 +327,7 @@ async def api_upload_esp32_ota_bin(
         res = await esp32_manager.dispatch_command(
             node_id=node_id,
             cmd_type="ota_update",
-            payload={"url": ota_url},
+            payload={"url": ota_url, "sha256": sha256_hex},
             timeout=85.0,
         )
         return {
@@ -311,17 +335,20 @@ async def api_upload_esp32_ota_bin(
             "node_id": node_id,
             "filename": filename,
             "size_bytes": len(data),
+            "sha256": sha256_hex,
             "ota_url": ota_url,
             "result": res,
         }
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        _ota_blobs.pop(token, None)
+        raise_safe_http_error(exc, f"OTA update failed for ESP32 node '{node_id}'", status_code=503, log=logger)
 
 
 @router.get("/ota-bin/{token}.bin")
 async def api_serve_esp32_ota_bin(token: str):
     _prune_ota_blobs()
-    entry = _ota_blobs.get(token)
+    # Single-use download token: burn immediately upon fetch
+    entry = _ota_blobs.pop(token, None)
     if not entry:
         raise HTTPException(status_code=404, detail="OTA firmware token expired or not found")
     _, blob, filename = entry
@@ -331,6 +358,7 @@ async def api_serve_esp32_ota_bin(token: str):
         headers={
             "Content-Length": str(len(blob)),
             "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Firmware-SHA256": hashlib.sha256(blob).hexdigest(),
         },
     )
 

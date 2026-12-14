@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import socket
 from typing import Any
 from urllib.parse import urlparse
 
@@ -44,6 +45,10 @@ EVENT_TYPES: tuple[dict[str, str], ...] = (
     {"id": "modem.offline", "group": "infrastructure", "label": "Modem Offline"},
     {"id": "esp32.online", "group": "infrastructure", "label": "ESP32 Node Online"},
     {"id": "esp32.offline", "group": "infrastructure", "label": "ESP32 Node Offline"},
+    {"id": "security.login_lockout", "group": "security", "label": "Security: Login Brute-Force Lockout"},
+    {"id": "security.password_changed", "group": "security", "label": "Security: Password Changed"},
+    {"id": "security.mfa_changed", "group": "security", "label": "Security: 2FA / TOTP Changed"},
+    {"id": "security.admin_action", "group": "security", "label": "Security: Sensitive Admin Action"},
 )
 
 VALID_EVENT_IDS: frozenset[str] = frozenset(
@@ -264,28 +269,60 @@ async def redact_channel_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_external_url(url: str, *, allow_private: bool = True) -> str:
-    """Validate an outbound HTTP(S) webhook/Jira URL and block cloud metadata targets."""
+def _check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> None:
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise ValueError("Link-local, multicast, or unspecified IP addresses are not allowed")
+    if not allow_private and (ip.is_private or ip.is_loopback or ip.is_reserved):
+        raise ValueError("Private or loopback addresses are blocked for this channel")
+
+
+def validate_external_url(
+    url: str,
+    *,
+    allow_private: bool = True,
+    require_https: bool = False,
+    resolve_dns: bool = True,
+) -> str:
+    """Validate an outbound HTTP(S) URL and block metadata, link-local, and (optionally) private/loopback IPs."""
     cleaned = (url or "").strip()
     if not cleaned:
         raise ValueError("URL is required")
     parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in ("http", "https"):
+    scheme = parsed.scheme.lower()
+    if require_https:
+        if scheme != "https":
+            raise ValueError("URL must use https://")
+    elif scheme not in ("http", "https"):
         raise ValueError("URL must start with http:// or https://")
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise ValueError("URL must include a valid hostname")
     if host in _BLOCKED_METADATA_HOSTS:
         raise ValueError("Cloud metadata endpoints are not allowed")
+    if not allow_private and host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+        raise ValueError("Private or loopback addresses are blocked for this channel")
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_link_local:
-            raise ValueError("Link-local addresses (169.254.0.0/16, fe80::/10) are not allowed")
-        if not allow_private and (ip.is_private or ip.is_loopback or ip.is_reserved):
-            raise ValueError("Private or loopback addresses are blocked for this channel")
+        _check_ip_allowed(ip, allow_private=allow_private)
+        return cleaned
     except ValueError as exc:
         if "not allowed" in str(exc) or "blocked" in str(exc):
             raise
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+            for info in infos:
+                addr_str = info[4][0]
+                if not addr_str:
+                    continue
+                resolved_ip = ipaddress.ip_address(addr_str.split("%", 1)[0])
+                _check_ip_allowed(resolved_ip, allow_private=allow_private)
+        except ValueError as exc:
+            if "not allowed" in str(exc) or "blocked" in str(exc):
+                raise
+        except OSError:
+            # Offline/unresolvable DNS handled at delivery time; literal IPs and metadata hostnames already checked
+            pass
     return cleaned
 
 
@@ -312,6 +349,8 @@ def _matches_pattern_expr(expr: str, value: str) -> bool:
     target = value or ""
     if len(cleaned) >= 2 and cleaned.startswith("/") and cleaned.endswith("/"):
         pattern = cleaned[1:-1]
+        if len(pattern) > 200:
+            return False
         try:
             return re.search(pattern, target, flags=re.IGNORECASE) is not None
         except re.error:

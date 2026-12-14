@@ -173,3 +173,143 @@ def test_encrypt_existing_sms_rows_migration_helper():
         reset_sms_crypto_cache()
         asyncio.run(_run())
     reset_sms_crypto_cache()
+
+
+def test_totp_mfa_replay_guard_and_backup_codes():
+    from app.services.totp_service import (
+        build_otpauth_uri,
+        clear_totp_replay_guard,
+        compute_totp,
+        consume_backup_code,
+        generate_backup_codes,
+        generate_totp_secret,
+        verify_totp_code,
+    )
+
+    clear_totp_replay_guard()
+    secret = generate_totp_secret()
+    assert len(secret) == 32
+    uri = build_otpauth_uri(secret, "admin")
+    assert uri.startswith("otpauth://totp/RaspSMS:admin?secret=")
+
+    now_ts = 1_800_000_000.0
+    code = compute_totp(secret, for_time=now_ts)
+    assert len(code) == 6 and code.isdigit()
+    assert verify_totp_code(secret, code, user_id=99, for_time=now_ts) is True
+    # Replay of same step for same user must be rejected
+    assert verify_totp_code(secret, code, user_id=99, for_time=now_ts) is False
+    # Next step succeeds
+    next_code = compute_totp(secret, for_time=now_ts + 30.0)
+    assert verify_totp_code(secret, next_code, user_id=99, for_time=now_ts + 30.0) is True
+    clear_totp_replay_guard(99)
+
+    plain_codes, hashed_codes = generate_backup_codes(8)
+    assert len(plain_codes) == 8
+    ok, rem = consume_backup_code(hashed_codes, plain_codes[0])
+    assert ok is True
+    assert len(rem) == 7
+    # Single-use: second attempt fails
+    ok2, rem2 = consume_backup_code(rem, plain_codes[0])
+    assert ok2 is False
+    assert len(rem2) == 7
+
+
+def test_login_lockout_ssrf_csrf_and_log_redaction():
+    import logging
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.auth import (
+        CurrentUser,
+        check_login_lockout,
+        clear_login_failures,
+        get_current_user,
+        record_login_failure,
+        reset_login_lockouts,
+    )
+    from app.main import RedactTokenQueryFilter, app as main_app
+    from app.routers import messages as messages_router
+    from app.routers import push as push_router
+    from app.routers import sims as sims_router
+    from app.services.notification_crypto import validate_external_url
+
+    # 1. Per-username lockout
+    reset_login_lockouts()
+    for i in range(4):
+        cnt, lock = record_login_failure("brute_user")
+        assert cnt == i + 1 and lock == 0
+    cnt, lock = record_login_failure("brute_user")
+    assert cnt == 5 and lock >= 60
+    assert check_login_lockout("brute_user") > 0
+    clear_login_failures("brute_user")
+    assert check_login_lockout("brute_user") == 0
+
+    # 2. SSRF validation (require_https + private/loopback/DNS resolution)
+    with pytest.raises(ValueError):
+        validate_external_url("http://127.0.0.1:8000/api", allow_private=False, require_https=True)
+    with pytest.raises(ValueError):
+        validate_external_url("https://169.254.169.254/latest/meta-data", allow_private=True, require_https=True)
+    with pytest.raises(ValueError):
+        validate_external_url("https://localhost/internal", allow_private=False, require_https=True)
+    with patch(
+        "app.services.notification_crypto.socket.getaddrinfo",
+        return_value=[(2, 1, 6, "", ("127.0.0.1", 443))],
+    ):
+        with pytest.raises(ValueError):
+            validate_external_url("https://rebind.evil.test/hook", allow_private=False, require_https=True)
+    with patch(
+        "app.services.notification_crypto.socket.getaddrinfo",
+        return_value=[(2, 1, 6, "", ("142.250.185.14", 443))],
+    ):
+        assert validate_external_url("https://fcm.googleapis.com/fcm/send/abc", allow_private=False, require_https=True)
+
+    # 3. Web Push subscribe rejects SSRF endpoint
+    test_app = FastAPI()
+    test_app.include_router(push_router.router)
+    test_app.include_router(messages_router.router)
+    test_app.include_router(sims_router.router)
+    non_admin = CurrentUser(id=2, username="vasia", role="user", allowed_sims=["6934941181"])
+    test_app.dependency_overrides[get_current_user] = lambda: non_admin
+    tc = TestClient(test_app)
+
+    r_ssrf = tc.post(
+        "/api/push/subscribe",
+        json={"endpoint": "http://127.0.0.1:8000/secret", "p256dh": "A" * 24, "auth": "B" * 16},
+    )
+    assert r_ssrf.status_code == 400
+
+    # 4. Non-admin cannot modify global SMS templates or hard-reset SIM hardware
+    r_tpl = tc.post("/api/sms-templates", json={"label": "Hack", "body": "x"})
+    assert r_tpl.status_code == 403
+    r_hr = tc.post("/api/sims/6934941181/hard-reset")
+    assert r_hr.status_code == 403
+
+    # 5. CSRF Origin / Sec-Fetch-Site middleware on main_app
+    mc = TestClient(main_app)
+    r_csrf = mc.post(
+        "/api/auth/logout",
+        cookies={settings.session_cookie_name: "fake-session"},
+        headers={"Origin": "https://evil.example.com", "Host": "sms.nanto.gr"},
+    )
+    assert r_csrf.status_code == 403
+    r_sfs = mc.post(
+        "/api/auth/logout",
+        cookies={settings.session_cookie_name: "fake-session"},
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert r_sfs.status_code == 403
+
+    # 6. Log token redaction filter
+    flt = RedactTokenQueryFilter()
+    rec = logging.LogRecord(
+        "uvicorn.error",
+        logging.INFO,
+        "",
+        0,
+        'WebSocket %s [accepted]',
+        ("/api/esp32/ws?node_id=tcall-1&token=tcall_SUPERSECRET123",),
+        None,
+    )
+    flt.filter(rec)
+    assert "SUPERSECRET123" not in rec.getMessage()
+    assert "token=REDACTED" in rec.getMessage()
