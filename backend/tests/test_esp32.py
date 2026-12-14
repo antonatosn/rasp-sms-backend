@@ -1829,3 +1829,62 @@ def test_esp32_undecodable_sms_modem_event_and_sent_at():
             assert pushed["dt"] == datetime(2026, 12, 14, 16, 10, 5)
 
     asyncio.run(_run())
+
+
+def test_esp32_291_telemetry_and_cmd_queued():
+    async def _run():
+        mgr = Esp32Manager()
+        sess = mgr.get_or_create_session("tcall-9")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        sess.pending_futures["cmd-99"] = fut
+
+        # cmd_queued must acknowledge cleanly WITHOUT resolving the pending future
+        q_res = await mgr.handle_node_event(
+            "tcall-9",
+            {"type": "cmd_queued", "cmd_id": "cmd-99", "queued": 1},
+        )
+        assert q_res == {"ok": True, "queued": True}
+        assert not fut.done()
+
+        # 2.9.x telemetry fields parse and populate session state
+        conn_cm, _, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"phone_id": None, "bound_sim_imsi": None},
+                {"phone_id": None, "bound_sim_imsi": None},
+            ]
+        )
+        with patch("app.services.esp32_manager.get_conn", conn_cm):
+            hb_res = await mgr.handle_node_event(
+                "tcall-9",
+                {
+                    "type": "hello",
+                    "firmware_version": "2.9.1-polish",
+                    "stack_hwm_bytes": 2480,
+                    "offline_reboots": 2,
+                    "sms_quarantined_count": 1,
+                    "sms_config_error": "HTTP 401",
+                    "last_power_urc": "UNDER-VOLTAGE POWER DOWN",
+                    "has_ap_pass": True,
+                    "has_custom_ca": True,
+                    "custom_ca_len": 1824,
+                },
+            )
+            assert hb_res["ok"] is True
+            assert sess.stack_hwm_bytes == 2480
+            assert sess.offline_reboots == 2
+            assert sess.sms_quarantined_count == 1
+            assert sess.sms_config_error == "HTTP 401"
+            assert sess.last_power_urc == "UNDER-VOLTAGE POWER DOWN"
+            assert sess.has_ap_pass is True
+            assert sess.custom_ca_len == 1824
+
+            # Omitting sms_config_error in subsequent heartbeat clears stale config error
+            await mgr.handle_node_event(
+                "tcall-9",
+                {"type": "hello", "sms_quarantined_count": 0},
+            )
+            assert sess.sms_quarantined_count == 0
+            assert sess.sms_config_error == ""
+
+    asyncio.run(_run())

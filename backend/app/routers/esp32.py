@@ -488,7 +488,7 @@ async def api_esp32_websocket(ws: WebSocket):
                     ack_err["event_id"] = event_id
                 await ws.send_json(ack_err)
                 continue
-            if msg_type != "cmd_result" and isinstance(res, dict):
+            if msg_type not in ("cmd_result", "cmd_queued") and isinstance(res, dict):
                 ack_out: dict[str, Any] = {"type": "ack", **res}
                 if event_id is not None:
                     ack_out["event_id"] = event_id

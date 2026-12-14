@@ -240,6 +240,8 @@ class Esp32Session:
     http_base: str = ""
     tls_insecure: bool = True
     has_custom_ca: bool = False
+    custom_ca_len: int = 0
+    has_ap_pass: bool = False
     last_ws_error: str = ""
     ntp_synced: bool = False
     ntp_server_1: str = "pool.ntp.org"
@@ -248,6 +250,11 @@ class Esp32Session:
     time_local: str = ""
     time_utc: str = ""
     boot_reason: str = ""
+    stack_hwm_bytes: int | None = None
+    offline_reboots: int = 0
+    sms_quarantined_count: int = 0
+    sms_config_error: str = ""
+    last_power_urc: str = ""
     at_fail_streak: int = 0
     hard_resets: int = 0
     cell_resets: int = 0
@@ -517,6 +524,8 @@ class Esp32Manager:
                     "http_base": sess.http_base if sess else "",
                     "tls_insecure": sess.tls_insecure if sess else True,
                     "has_custom_ca": sess.has_custom_ca if sess else False,
+                    "custom_ca_len": sess.custom_ca_len if sess else 0,
+                    "has_ap_pass": sess.has_ap_pass if sess else False,
                     "last_ws_error": sess.last_ws_error if sess else "",
                     "ntp_synced": sess.ntp_synced if (online and sess) else False,
                     "ntp_server_1": sess.ntp_server_1 if sess else "pool.ntp.org",
@@ -525,6 +534,11 @@ class Esp32Manager:
                     "time_local": sess.time_local if (online and sess) else "",
                     "time_utc": sess.time_utc if (online and sess) else "",
                     "boot_reason": sess.boot_reason if sess else "",
+                    "stack_hwm_bytes": sess.stack_hwm_bytes if (online and sess) else None,
+                    "offline_reboots": sess.offline_reboots if sess else 0,
+                    "sms_quarantined_count": sess.sms_quarantined_count if (online and sess) else 0,
+                    "sms_config_error": sess.sms_config_error if (online and sess) else "",
+                    "last_power_urc": sess.last_power_urc if sess else "",
                     "at_fail_streak": sess.at_fail_streak if sess else 0,
                     "hard_resets": sess.hard_resets if sess else 0,
                     "cell_resets": sess.cell_resets if sess else 0,
@@ -2206,6 +2220,11 @@ class Esp32Manager:
 
         ev_type = str(data.get("type") or "telemetry").strip().lower()
 
+        if ev_type == "cmd_queued":
+            # Firmware 2.8.2+: command accepted and queued behind an active SMS batch;
+            # leave pending_futures unresolved until the real cmd_result arrives.
+            return {"ok": True, "queued": True}
+
         if ev_type == "cmd_result":
             if data.get("fw_version") or data.get("firmware_version"):
                 await self._update_session_telemetry(sess, data, modem_manager)
@@ -2525,6 +2544,10 @@ class Esp32Manager:
             sess.tls_insecure = bool(data["tls_insecure"])
         if data.get("has_custom_ca") is not None:
             sess.has_custom_ca = bool(data["has_custom_ca"])
+        if data.get("custom_ca_len") is not None:
+            sess.custom_ca_len = max(0, int(data["custom_ca_len"]))
+        if data.get("has_ap_pass") is not None:
+            sess.has_ap_pass = bool(data["has_ap_pass"])
         if data.get("last_ws_error") is not None:
             sess.last_ws_error = str(data["last_ws_error"])[:200]
         if data.get("ntp_synced") is not None:
@@ -2541,6 +2564,19 @@ class Esp32Manager:
             sess.time_utc = str(data["time_utc"])[:64]
         if data.get("boot_reason") is not None:
             sess.boot_reason = str(data["boot_reason"])[:80]
+        if data.get("stack_hwm_bytes") is not None:
+            sess.stack_hwm_bytes = max(0, int(data["stack_hwm_bytes"]))
+        if data.get("offline_reboots") is not None:
+            sess.offline_reboots = max(0, int(data["offline_reboots"]))
+        if data.get("sms_quarantined_count") is not None:
+            sess.sms_quarantined_count = max(0, int(data["sms_quarantined_count"]))
+        if "sms_config_error" in data:
+            sess.sms_config_error = str(data.get("sms_config_error") or "")[:64]
+        elif data.get("sms_quarantined_count") is not None:
+            # Field omitted by 2.9.1 when no config error is active
+            sess.sms_config_error = ""
+        if data.get("last_power_urc") is not None:
+            sess.last_power_urc = str(data["last_power_urc"])[:80]
         if data.get("at_fail_streak") is not None:
             sess.at_fail_streak = int(data["at_fail_streak"])
         if data.get("hard_resets") is not None:
