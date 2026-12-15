@@ -417,6 +417,22 @@ class Esp32Manager:
                         last_seen_at timestamptz
                     );
                     CREATE INDEX IF NOT EXISTS esp32_node_phone_idx ON esp32_node (phone_id);
+                    CREATE TABLE IF NOT EXISTS esp32_sim_archive (
+                        id bigserial PRIMARY KEY,
+                        node_id varchar(64) NOT NULL,
+                        phone_id varchar(32) NULL,
+                        sim_slot integer NOT NULL,
+                        pdu_hash varchar(16) NOT NULL,
+                        raw_pdu text NOT NULL,
+                        sender varchar(64) NOT NULL DEFAULT '',
+                        text_decoded text NOT NULL DEFAULT '',
+                        source varchar(32) NOT NULL DEFAULT 'flush_sim_recovered',
+                        archived_at timestamptz NOT NULL DEFAULT now()
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS esp32_sim_archive_node_slot_hash_idx
+                        ON esp32_sim_archive (node_id, sim_slot, pdu_hash);
+                    CREATE INDEX IF NOT EXISTS esp32_sim_archive_node_dt_idx
+                        ON esp32_sim_archive (node_id, archived_at DESC);
                     """
                 )
                 await conn.commit()
@@ -856,14 +872,21 @@ class Esp32Manager:
         sess = self.sessions.get(old_nid)
         if target_nid != old_nid and push_to_device and sess is not None and sess.is_online():
             try:
-                await self.dispatch_command(
+                set_res = await self.dispatch_command(
                     old_nid,
                     "set_config",
                     {"node_id": target_nid},
                     timeout=12.0,
                     raise_on_error=False,
                 )
-                pushed_to_device = True
+                if set_res.get("ok") is True:
+                    pushed_to_device = True
+                else:
+                    push_error = str(
+                        set_res.get("error")
+                        or set_res.get("message")
+                        or "Device rejected node_id update"
+                    )
             except Exception as exc:
                 push_error = str(exc)
 
@@ -2144,10 +2167,15 @@ class Esp32Manager:
                 sess.pending_commands.append(envelope)
 
             res = await asyncio.wait_for(fut, timeout=timeout)
-            if raise_on_error and res.get("result_unknown"):
-                raise RuntimeError(
-                    f"ESP32 command '{cmd_type}' duplicate reply had unknown outcome (evicted from device cache)"
+            if res.get("result_unknown"):
+                err_msg = str(
+                    res.get("error")
+                    or f"ESP32 command '{cmd_type}' duplicate reply had unknown outcome (evicted from device cache)"
                 )
+                res = {**res, "ok": False, "error": err_msg}
+                if raise_on_error:
+                    raise RuntimeError(err_msg)
+                return res
             if raise_on_error and not res.get("ok", True):
                 err_msg = str(res.get("error") or f"ESP32 command '{cmd_type}' failed")
                 raise RuntimeError(err_msg)
@@ -2205,13 +2233,75 @@ class Esp32Manager:
             )
         return results
 
+    async def archive_sim_pdus(
+        self,
+        node_id: str,
+        remaining: list[dict[str, Any]],
+        *,
+        phone_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Persist undelivered SIM PDUs into esp32_sim_archive before confirmed deletion (no PDU PII in logs)."""
+        safe_id = str(node_id or "").replace("\r", "").replace("\n", "").strip()[:64]
+        sess = self.sessions.get(node_id)
+        eff_pid = phone_id or (sess.phone_id if sess is not None else None)
+        rows_to_store: list[tuple[str, str | None, int, str, str, str, str]] = []
+        confirm: list[dict[str, Any]] = []
+
+        for item in remaining:
+            if not isinstance(item, dict):
+                continue
+            idx = item.get("index")
+            pdu_hash = str(item.get("pdu_hash") or "").strip().lower()[:16]
+            pdu_hex = str(item.get("pdu") or "").replace("\r", "").replace("\n", "").strip()[:512]
+            if idx is None or not pdu_hash:
+                continue
+            slot_i = int(idx)
+            sender = ""
+            text_decoded = ""
+            if pdu_hex:
+                try:
+                    decoded = decode_deliver_pdu(pdu_hex)
+                    if decoded:
+                        sender = str(decoded.get("sender") or "").strip()[:64]
+                        text_decoded = str(decoded.get("text") or "")
+                except Exception:
+                    pass
+            rows_to_store.append((safe_id, eff_pid, slot_i, pdu_hash, pdu_hex, sender, text_decoded))
+            confirm.append({"index": slot_i, "pdu_hash": pdu_hash})
+
+        if not rows_to_store:
+            return []
+
+        async with get_conn() as conn:
+            async with conn.cursor() as cur:
+                for row in rows_to_store:
+                    await cur.execute(
+                        """
+                        INSERT INTO esp32_sim_archive (
+                            node_id, phone_id, sim_slot, pdu_hash, raw_pdu, sender, text_decoded
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (node_id, sim_slot, pdu_hash) DO NOTHING
+                        """,
+                        row,
+                    )
+            await conn.commit()
+
+        logger.warning(
+            "ESP32 %s flush_sim archived %d undelivered SMS in esp32_sim_archive: %s",
+            safe_id,
+            len(confirm),
+            ", ".join(f"slot={c['index']} hash={c['pdu_hash']}" for c in confirm),
+        )
+        return confirm
+
     async def flush_sim_via_node(
         self,
         node_id: str,
         worker: Any = None,
         force: bool = False,
     ) -> dict[str, Any]:
-        """Drain SIM SMS via ESP32 node; when force=True, run two-phase hash-confirmed deletion."""
+        """Drain SIM SMS via ESP32 node; when force=True, persist remaining[] to DB then send hash-confirmed delete."""
         res = await self.dispatch_command(
             node_id=node_id,
             cmd_type="flush_sim",
@@ -2223,35 +2313,36 @@ class Esp32Manager:
         sim_size = int(res.get("sim_size", 30)) or 30
         remaining = res.get("remaining") if isinstance(res.get("remaining"), list) else []
 
+        archived_count = 0
+        phase2_ran = False
+        deleted_indexes: list[int] = []
+        kept_indexes: list[int] | None = None
+        mismatched_indexes: list[int] = []
+
         if not res.get("ok", True) and remaining:
-            safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
-            confirm: list[dict[str, Any]] = []
-            for item in remaining:
-                if not isinstance(item, dict):
-                    continue
-                idx = item.get("index")
-                pdu_hash = str(item.get("pdu_hash") or "").strip().lower()[:16]
-                pdu_hex = str(item.get("pdu") or "").replace("\r", "").replace("\n", "").strip()[:512]
-                logger.warning(
-                    "ESP32 %s flush_sim archived undelivered SMS slot=%s hash=%s pdu=%s",
-                    safe_id,
-                    idx,
-                    pdu_hash,
-                    pdu_hex,
-                )
-                if idx is not None and pdu_hash:
-                    confirm.append({"index": int(idx), "pdu_hash": pdu_hash})
+            sess = self.sessions.get(node_id)
+            eff_pid = getattr(worker, "phone_id", None) or (sess.phone_id if sess is not None else None)
+            confirm = await self.archive_sim_pdus(node_id, remaining, phone_id=eff_pid)
+            archived_count = len(confirm)
 
             if force and confirm:
+                phase2_ran = True
                 res2 = await self.dispatch_command(
                     node_id=node_id,
                     cmd_type="flush_sim",
                     payload={"force": True, "confirm": confirm},
                     timeout=65.0,
+                    raise_on_error=False,
                 )
                 deleted += int(res2.get("undelivered_deleted", 0))
                 sim_used = int(res2.get("sim_used", sim_used))
                 sim_size = int(res2.get("sim_size", sim_size)) or 30
+                if isinstance(res2.get("deleted_indexes"), list):
+                    deleted_indexes = [int(x) for x in res2["deleted_indexes"]]
+                if isinstance(res2.get("kept_indexes"), list):
+                    kept_indexes = [int(x) for x in res2["kept_indexes"]]
+                if isinstance(res2.get("mismatched_indexes"), list):
+                    mismatched_indexes = [int(x) for x in res2["mismatched_indexes"]]
                 res = res2
 
         sess = self.sessions.get(node_id)
@@ -2261,10 +2352,24 @@ class Esp32Manager:
         if worker is not None:
             worker.sim_used = sim_used
             worker.sim_size = sim_size
-        out: dict[str, int] = {"deleted": deleted, "sim_used": sim_used, "sim_size": sim_size}
-        rem_left = len(remaining) if not (force and res.get("ok", False)) else 0
+
+        out: dict[str, Any] = {"deleted": deleted, "sim_used": sim_used, "sim_size": sim_size}
+        if phase2_ran:
+            rem_left = max(len(kept_indexes), sim_used) if kept_indexes is not None else sim_used
+        else:
+            rem_left = max(len(remaining), sim_used) if not res.get("ok", True) else 0
         if rem_left > 0:
             out["remaining"] = rem_left
+        if archived_count > 0:
+            out["archived"] = archived_count
+        if deleted_indexes:
+            out["deleted_indexes"] = deleted_indexes
+        if kept_indexes:
+            out["kept_indexes"] = kept_indexes
+        if mismatched_indexes:
+            out["mismatched_indexes"] = mismatched_indexes
+        if res.get("partial"):
+            out["partial"] = True
         return out
 
     async def handle_node_event(self, node_id: str, data: dict[str, Any]) -> dict[str, Any]:
