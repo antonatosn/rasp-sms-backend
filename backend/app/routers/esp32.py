@@ -268,6 +268,7 @@ async def api_send_esp32_command(
         "at",
         "ussd",
         "send_ussd",
+        "flush_sim",
         "diag",
         "full_diag",
         "server_diag",
@@ -283,13 +284,30 @@ async def api_send_esp32_command(
         "identify",
     }
     try:
-        res = await esp32_manager.dispatch_command(
-            node_id=node_id,
-            cmd_type=cmd_type,
-            payload=body.payload,
-            timeout=body.timeout,
-            raise_on_error=(cmd_type not in non_throwing_types),
-        )
+        if cmd_type == "flush_sim":
+            payload = body.payload or {}
+            if bool(payload.get("force")) and not payload.get("confirm") and not payload.get("unconfirmed"):
+                res = await esp32_manager.flush_sim_via_node(node_id=node_id, force=True)
+            else:
+                res = await esp32_manager.dispatch_command(
+                    node_id=node_id,
+                    cmd_type="flush_sim",
+                    payload=payload,
+                    timeout=max(float(body.timeout), 65.0),
+                    raise_on_error=False,
+                )
+                rem = res.get("remaining")
+                if isinstance(rem, list) and rem:
+                    archived = await esp32_manager.archive_sim_pdus(node_id, rem)
+                    res = {**res, "archived": len(archived)}
+        else:
+            res = await esp32_manager.dispatch_command(
+                node_id=node_id,
+                cmd_type=cmd_type,
+                payload=body.payload,
+                timeout=body.timeout,
+                raise_on_error=(cmd_type not in non_throwing_types),
+            )
         return {"ok": True, "node_id": node_id, "command": cmd_type, "result": res}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc))

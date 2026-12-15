@@ -476,3 +476,21 @@ CREATE TABLE IF NOT EXISTS notification_oauth_state (
 );
 CREATE INDEX IF NOT EXISTS notification_oauth_state_exp_idx
     ON notification_oauth_state (expires_at);
+
+-- Archive of undelivered SIM PDUs recovered during ESP32 two-phase flush_sim before confirmed deletion
+CREATE TABLE IF NOT EXISTS esp32_sim_archive (
+    id bigserial PRIMARY KEY,
+    node_id varchar(64) NOT NULL,
+    phone_id varchar(32) NULL,
+    sim_slot integer NOT NULL,
+    pdu_hash varchar(16) NOT NULL,
+    raw_pdu text NOT NULL,
+    sender varchar(64) NOT NULL DEFAULT '',
+    text_decoded text NOT NULL DEFAULT '',
+    source varchar(32) NOT NULL DEFAULT 'flush_sim_recovered',
+    archived_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS esp32_sim_archive_node_slot_hash_idx
+    ON esp32_sim_archive (node_id, sim_slot, pdu_hash);
+CREATE INDEX IF NOT EXISTS esp32_sim_archive_node_dt_idx
+    ON esp32_sim_archive (node_id, archived_at DESC);

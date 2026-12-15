@@ -589,6 +589,43 @@ def test_esp32_and_sims_hardware_routers():
         assert r_cmd.status_code == 200
         assert r_cmd.json()["result"]["response"] == "OK"
 
+    with (
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "dispatch_command",
+            new_callable=AsyncMock,
+            return_value={
+                "ok": False,
+                "deleted": 1,
+                "sim_used": 1,
+                "sim_size": 30,
+                "remaining": [{"index": 2, "pdu": "00040A", "pdu_hash": "1234abcd"}],
+            },
+        ),
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "archive_sim_pdus",
+            new_callable=AsyncMock,
+            return_value=[{"index": 2, "pdu_hash": "1234abcd"}],
+        ) as mock_arch,
+    ):
+        r_fl1 = client.post("/api/esp32/nodes/n1/command", json={"type": "flush_sim", "payload": {}})
+        assert r_fl1.status_code == 200
+        assert r_fl1.json()["result"]["archived"] == 1
+        assert r_fl1.json()["result"]["remaining"][0]["pdu_hash"] == "1234abcd"
+        mock_arch.assert_awaited_once()
+
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "flush_sim_via_node",
+        new_callable=AsyncMock,
+        return_value={"deleted": 2, "sim_used": 0, "sim_size": 30, "archived": 1, "deleted_indexes": [2]},
+    ) as mock_fl2:
+        r_fl2 = client.post("/api/esp32/nodes/n1/command", json={"type": "flush_sim", "payload": {"force": True}})
+        assert r_fl2.status_code == 200
+        assert r_fl2.json()["result"]["archived"] == 1
+        mock_fl2.assert_awaited_once_with(node_id="n1", force=True)
+
     with patch.object(
         esp32_router_mod.esp32_manager,
         "dispatch_command",
@@ -1894,7 +1931,8 @@ def test_esp32_291_telemetry_and_cmd_queued():
             assert sess.nvs_used_entries == 180
             assert sess.nvs_available_entries == 324
 
-        # S2: result_unknown=True raises RuntimeError instead of being treated as ok=True
+        # S2 & T3: result_unknown=True raises RuntimeError when raise_on_error=True,
+        # AND normalizes to ok=False + error even when raise_on_error=False!
         ws = MagicMock()
         async def _send_unknown(env):
             await mgr.handle_node_event(
@@ -1909,8 +1947,35 @@ def test_esp32_291_telemetry_and_cmd_queued():
         except RuntimeError as exc:
             assert "unknown outcome" in str(exc)
 
-        # S4: Two-phase confirmed flush_sim archives remaining PDUs then sends confirm=[{index, pdu_hash}]
+        non_throw_res = await mgr.dispatch_command("tcall-9", "set_config", {"node_id": "tcall-9"}, raise_on_error=False)
+        assert non_throw_res["ok"] is False
+        assert non_throw_res["result_unknown"] is True
+        assert "unknown outcome" in non_throw_res["error"]
+
+        # T3: rename_node sets pushed_to_device=False and records push_error when set_config fails/result_unknown
+        conn_cm_rn, _, _ = _make_mock_get_conn(
+            fetchone_side_effect=[
+                {"node_id": "tcall-9", "label": "Old", "phone_id": None, "imsi": ""},
+                None,
+            ]
+        )
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_rn),
+            patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock),
+        ):
+            rn_res = await mgr.rename_node("tcall-9", new_node_id="tcall-9b")
+            assert rn_res["pushed_to_device"] is False
+            assert "unknown outcome" in (rn_res["push_error"] or "")
+        # Restore session key for subsequent checks
+        sess = mgr.sessions.pop("tcall-9b")
+        sess.node_id = "tcall-9"
+        mgr.sessions["tcall-9"] = sess
+
+        # S4, T2 & T4: Two-phase confirmed flush_sim persists remaining[] into esp32_sim_archive (no PII in logs)
+        # before sending confirm=[{index, pdu_hash}]
         calls: list[dict[str, Any]] = []
+        # Valid GSM-7 DELIVER PDU (sender "+306912345678" / text "Hello")
+        sample_pdu = "00040C9103962143658700006221412100008005C8329BFD06"
         async def _send_flush(env):
             calls.append(env)
             if not env.get("force"):
@@ -1923,7 +1988,7 @@ def test_esp32_291_telemetry_and_cmd_queued():
                         "deleted": 1,
                         "sim_used": 1,
                         "sim_size": 30,
-                        "remaining": [{"index": 3, "pdu": "00040A", "pdu_hash": "deadbeef"}],
+                        "remaining": [{"index": 3, "pdu": sample_pdu, "pdu_hash": "deadbeef"}],
                     },
                 )
             else:
@@ -1938,13 +2003,116 @@ def test_esp32_291_telemetry_and_cmd_queued():
                         "undelivered_deleted": 1,
                         "deleted_indexes": [3],
                         "kept_indexes": [],
+                        "mismatched_indexes": [],
                         "sim_used": 0,
                         "sim_size": 30,
                     },
                 )
         ws.send_json = AsyncMock(side_effect=_send_flush)
-        flushed = await mgr.flush_sim_via_node("tcall-9", force=True)
+        conn_cm_arch, mock_conn_arch, mock_cur_arch = _make_mock_get_conn()
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm_arch),
+            patch("app.services.esp32_manager.logger.warning") as mock_warn,
+        ):
+            flushed = await mgr.flush_sim_via_node("tcall-9", force=True)
         assert len(calls) == 2
-        assert flushed == {"deleted": 2, "sim_used": 0, "sim_size": 30}
+        assert mock_conn_arch.commit.called
+        arch_calls = [c for c in mock_cur_arch.execute.await_args_list if "esp32_sim_archive" in str(c.args[0])]
+        assert len(arch_calls) == 1
+        assert arch_calls[0].args[1][4] == sample_pdu
+        assert arch_calls[0].args[1][6] == "Hello"
+        # Ensure raw PDU / decoded text PII never leaks into application logs
+        warn_text = " ".join(str(a) for call in mock_warn.call_args_list for a in call.args)
+        assert "deadbeef" in warn_text
+        assert sample_pdu not in warn_text
+        assert "Hello" not in warn_text
+        assert flushed == {
+            "deleted": 2,
+            "sim_used": 0,
+            "sim_size": 30,
+            "archived": 1,
+            "deleted_indexes": [3],
+        }
+
+        # T4: Phase-2 reply with ok=True but unconfirmed kept_indexes=[5] still reports remaining=1
+        async def _send_flush_kept(env):
+            if not env.get("force"):
+                await mgr.handle_node_event(
+                    "tcall-9",
+                    {
+                        "type": "cmd_result",
+                        "cmd_id": env["cmd_id"],
+                        "ok": False,
+                        "deleted": 0,
+                        "sim_used": 2,
+                        "sim_size": 30,
+                        "remaining": [{"index": 3, "pdu": "00040A", "pdu_hash": "deadbeef"}],
+                    },
+                )
+            else:
+                await mgr.handle_node_event(
+                    "tcall-9",
+                    {
+                        "type": "cmd_result",
+                        "cmd_id": env["cmd_id"],
+                        "ok": True,
+                        "deleted": 1,
+                        "undelivered_deleted": 1,
+                        "deleted_indexes": [3],
+                        "kept_indexes": [5],
+                        "mismatched_indexes": [],
+                        "sim_used": 1,
+                        "sim_size": 30,
+                    },
+                )
+        ws.send_json = AsyncMock(side_effect=_send_flush_kept)
+        conn_cm_arch_k, _, _ = _make_mock_get_conn()
+        with patch("app.services.esp32_manager.get_conn", conn_cm_arch_k):
+            flushed_kept = await mgr.flush_sim_via_node("tcall-9", force=True)
+        assert flushed_kept["remaining"] == 1
+        assert flushed_kept["kept_indexes"] == [5]
+        assert "partial" not in flushed_kept
+
+        # T4: Phase-2 reply with mismatched_indexes (ok=False, partial=True) or unconfirmed kept_indexes (ok=True)
+        # accurately reports remaining count instead of assuming 0.
+        async def _send_flush_mismatch(env):
+            if not env.get("force"):
+                await mgr.handle_node_event(
+                    "tcall-9",
+                    {
+                        "type": "cmd_result",
+                        "cmd_id": env["cmd_id"],
+                        "ok": False,
+                        "deleted": 0,
+                        "sim_used": 2,
+                        "sim_size": 30,
+                        "remaining": [{"index": 3, "pdu": "00040A", "pdu_hash": "deadbeef"}],
+                    },
+                )
+            else:
+                await mgr.handle_node_event(
+                    "tcall-9",
+                    {
+                        "type": "cmd_result",
+                        "cmd_id": env["cmd_id"],
+                        "ok": False,
+                        "partial": True,
+                        "deleted": 0,
+                        "undelivered_deleted": 0,
+                        "deleted_indexes": [],
+                        "kept_indexes": [3, 5],
+                        "mismatched_indexes": [3],
+                        "sim_used": 2,
+                        "sim_size": 30,
+                    },
+                )
+        ws.send_json = AsyncMock(side_effect=_send_flush_mismatch)
+        conn_cm_arch2, _, _ = _make_mock_get_conn()
+        with patch("app.services.esp32_manager.get_conn", conn_cm_arch2):
+            flushed_mm = await mgr.flush_sim_via_node("tcall-9", force=True)
+        assert flushed_mm["remaining"] == 2
+        assert flushed_mm["kept_indexes"] == [3, 5]
+        assert flushed_mm["mismatched_indexes"] == [3]
+        assert flushed_mm["partial"] is True
 
     asyncio.run(_run())
