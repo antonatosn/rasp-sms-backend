@@ -251,6 +251,8 @@ class Esp32Session:
     time_utc: str = ""
     boot_reason: str = ""
     stack_hwm_bytes: int | None = None
+    nvs_used_entries: int | None = None
+    nvs_available_entries: int | None = None
     offline_reboots: int = 0
     sms_quarantined_count: int = 0
     sms_config_error: str = ""
@@ -535,6 +537,8 @@ class Esp32Manager:
                     "time_utc": sess.time_utc if (online and sess) else "",
                     "boot_reason": sess.boot_reason if sess else "",
                     "stack_hwm_bytes": sess.stack_hwm_bytes if (online and sess) else None,
+                    "nvs_used_entries": sess.nvs_used_entries if (online and sess) else None,
+                    "nvs_available_entries": sess.nvs_available_entries if (online and sess) else None,
                     "offline_reboots": sess.offline_reboots if sess else 0,
                     "sms_quarantined_count": sess.sms_quarantined_count if (online and sess) else 0,
                     "sms_config_error": sess.sms_config_error if (online and sess) else "",
@@ -2032,6 +2036,11 @@ class Esp32Manager:
         sess = self.get_or_create_session(node_id, phone_id)
         was_online = sess.is_online()
         if sess.ws is not None and sess.ws is not ws:
+            safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
+            logger.warning(
+                "ESP32 node '%s' replaced an active WebSocket session (possible duplicate node_id)",
+                safe_id,
+            )
             try:
                 await sess.ws.close(code=1001)
             except Exception:
@@ -2135,6 +2144,10 @@ class Esp32Manager:
                 sess.pending_commands.append(envelope)
 
             res = await asyncio.wait_for(fut, timeout=timeout)
+            if raise_on_error and res.get("result_unknown"):
+                raise RuntimeError(
+                    f"ESP32 command '{cmd_type}' duplicate reply had unknown outcome (evicted from device cache)"
+                )
             if raise_on_error and not res.get("ok", True):
                 err_msg = str(res.get("error") or f"ESP32 command '{cmd_type}' failed")
                 raise RuntimeError(err_msg)
@@ -2192,11 +2205,55 @@ class Esp32Manager:
             )
         return results
 
-    async def flush_sim_via_node(self, node_id: str, worker: Any = None) -> dict[str, int]:
-        res = await self.dispatch_command(node_id=node_id, cmd_type="flush_sim", timeout=25.0)
+    async def flush_sim_via_node(
+        self,
+        node_id: str,
+        worker: Any = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Drain SIM SMS via ESP32 node; when force=True, run two-phase hash-confirmed deletion."""
+        res = await self.dispatch_command(
+            node_id=node_id,
+            cmd_type="flush_sim",
+            timeout=65.0,
+            raise_on_error=False,
+        )
         deleted = int(res.get("deleted", 0))
         sim_used = int(res.get("sim_used", 0))
         sim_size = int(res.get("sim_size", 30)) or 30
+        remaining = res.get("remaining") if isinstance(res.get("remaining"), list) else []
+
+        if not res.get("ok", True) and remaining:
+            safe_id = str(node_id or "").replace("\r", "").replace("\n", "")
+            confirm: list[dict[str, Any]] = []
+            for item in remaining:
+                if not isinstance(item, dict):
+                    continue
+                idx = item.get("index")
+                pdu_hash = str(item.get("pdu_hash") or "").strip().lower()[:16]
+                pdu_hex = str(item.get("pdu") or "").replace("\r", "").replace("\n", "").strip()[:512]
+                logger.warning(
+                    "ESP32 %s flush_sim archived undelivered SMS slot=%s hash=%s pdu=%s",
+                    safe_id,
+                    idx,
+                    pdu_hash,
+                    pdu_hex,
+                )
+                if idx is not None and pdu_hash:
+                    confirm.append({"index": int(idx), "pdu_hash": pdu_hash})
+
+            if force and confirm:
+                res2 = await self.dispatch_command(
+                    node_id=node_id,
+                    cmd_type="flush_sim",
+                    payload={"force": True, "confirm": confirm},
+                    timeout=65.0,
+                )
+                deleted += int(res2.get("undelivered_deleted", 0))
+                sim_used = int(res2.get("sim_used", sim_used))
+                sim_size = int(res2.get("sim_size", sim_size)) or 30
+                res = res2
+
         sess = self.sessions.get(node_id)
         if sess is not None:
             sess.sim_used = sim_used
@@ -2204,7 +2261,11 @@ class Esp32Manager:
         if worker is not None:
             worker.sim_used = sim_used
             worker.sim_size = sim_size
-        return {"deleted": deleted, "sim_used": sim_used, "sim_size": sim_size}
+        out: dict[str, int] = {"deleted": deleted, "sim_used": sim_used, "sim_size": sim_size}
+        rem_left = len(remaining) if not (force and res.get("ok", False)) else 0
+        if rem_left > 0:
+            out["remaining"] = rem_left
+        return out
 
     async def handle_node_event(self, node_id: str, data: dict[str, Any]) -> dict[str, Any]:
         """Process an incoming event from an ESP32 node (via WebSocket or HTTP POST)."""
@@ -2566,6 +2627,10 @@ class Esp32Manager:
             sess.boot_reason = str(data["boot_reason"])[:80]
         if data.get("stack_hwm_bytes") is not None:
             sess.stack_hwm_bytes = max(0, int(data["stack_hwm_bytes"]))
+        if data.get("nvs_used_entries") is not None:
+            sess.nvs_used_entries = max(0, int(data["nvs_used_entries"]))
+        if data.get("nvs_available_entries") is not None:
+            sess.nvs_available_entries = max(0, int(data["nvs_available_entries"]))
         if data.get("offline_reboots") is not None:
             sess.offline_reboots = max(0, int(data["offline_reboots"]))
         if data.get("sms_quarantined_count") is not None:
