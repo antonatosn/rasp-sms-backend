@@ -1882,9 +1882,69 @@ def test_esp32_291_telemetry_and_cmd_queued():
             # Omitting sms_config_error in subsequent heartbeat clears stale config error
             await mgr.handle_node_event(
                 "tcall-9",
-                {"type": "hello", "sms_quarantined_count": 0},
+                {
+                    "type": "hello",
+                    "sms_quarantined_count": 0,
+                    "nvs_used_entries": 180,
+                    "nvs_available_entries": 324,
+                },
             )
             assert sess.sms_quarantined_count == 0
             assert sess.sms_config_error == ""
+            assert sess.nvs_used_entries == 180
+            assert sess.nvs_available_entries == 324
+
+        # S2: result_unknown=True raises RuntimeError instead of being treated as ok=True
+        ws = MagicMock()
+        async def _send_unknown(env):
+            await mgr.handle_node_event(
+                "tcall-9",
+                {"type": "cmd_result", "cmd_id": env["cmd_id"], "duplicate": True, "result_unknown": True},
+            )
+        ws.send_json = AsyncMock(side_effect=_send_unknown)
+        sess.ws = ws
+        try:
+            await mgr.dispatch_command("tcall-9", "send_sms", {"destination": "+3069000000", "text": "hi"})
+            raise AssertionError("Expected RuntimeError on result_unknown")
+        except RuntimeError as exc:
+            assert "unknown outcome" in str(exc)
+
+        # S4: Two-phase confirmed flush_sim archives remaining PDUs then sends confirm=[{index, pdu_hash}]
+        calls: list[dict[str, Any]] = []
+        async def _send_flush(env):
+            calls.append(env)
+            if not env.get("force"):
+                await mgr.handle_node_event(
+                    "tcall-9",
+                    {
+                        "type": "cmd_result",
+                        "cmd_id": env["cmd_id"],
+                        "ok": False,
+                        "deleted": 1,
+                        "sim_used": 1,
+                        "sim_size": 30,
+                        "remaining": [{"index": 3, "pdu": "00040A", "pdu_hash": "deadbeef"}],
+                    },
+                )
+            else:
+                assert env.get("confirm") == [{"index": 3, "pdu_hash": "deadbeef"}]
+                await mgr.handle_node_event(
+                    "tcall-9",
+                    {
+                        "type": "cmd_result",
+                        "cmd_id": env["cmd_id"],
+                        "ok": True,
+                        "deleted": 1,
+                        "undelivered_deleted": 1,
+                        "deleted_indexes": [3],
+                        "kept_indexes": [],
+                        "sim_used": 0,
+                        "sim_size": 30,
+                    },
+                )
+        ws.send_json = AsyncMock(side_effect=_send_flush)
+        flushed = await mgr.flush_sim_via_node("tcall-9", force=True)
+        assert len(calls) == 2
+        assert flushed == {"deleted": 2, "sim_used": 0, "sim_size": 30}
 
     asyncio.run(_run())
