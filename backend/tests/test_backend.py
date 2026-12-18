@@ -310,6 +310,7 @@ def test_system_manager_and_endpoints():
         overview = client.get("/api/system/overview")
         assert overview.status_code == 200
         data = overview.json()
+        assert data["app_version"] == settings.app_version
         assert "sims" in data
         assert "agents" in data
         assert "modems" in data

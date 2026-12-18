@@ -142,7 +142,4 @@ app.include_router(notifications.router)
 
 @app.get("/api/health")
 async def health():
-    out = {"status": "ok", "version": settings.app_version}
-    if settings.app_git_sha:
-        out["git_sha"] = settings.app_git_sha
-    return out
+    return {"status": "ok"}

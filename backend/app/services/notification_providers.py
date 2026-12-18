@@ -882,20 +882,37 @@ async def deliver_telegram(
     async with httpx.AsyncClient(timeout=timeout_sec) as client:
         resp = await client.post(url, json=body)
 
-    snippet = _truncate(resp.text)
+    # V2: Never store Telegram's raw response body (which echoes back the sent SMS text & sender).
     ok = 200 <= resp.status_code < 300
-    if ok:
-        try:
-            data = resp.json()
+    msg_id: Any = None
+    err_desc = ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
             if data.get("ok") is False:
                 ok = False
-        except Exception:
-            pass
+            res_obj = data.get("result")
+            if isinstance(res_obj, dict) and res_obj.get("message_id") is not None:
+                msg_id = res_obj["message_id"]
+            if not ok:
+                ec = data.get("error_code")
+                desc = str(data.get("description") or "").strip()
+                err_desc = f"{ec}: {desc}" if (ec is not None and desc) else (desc or resp.reason_phrase or "")
+    except Exception:
+        if not ok:
+            err_desc = resp.reason_phrase or "invalid response"
+
+    if ok:
+        snippet = f"Telegram OK (message_id={msg_id})" if msg_id is not None else "Telegram OK"
+        err_msg = None
+    else:
+        snippet = _truncate(f"Telegram API error ({resp.status_code}): {err_desc}".strip(), 200)
+        err_msg = f"Telegram API HTTP {resp.status_code}: {err_desc or 'request failed'}"
     return DeliveryResult(
         ok=ok,
         http_status=resp.status_code,
         response_snippet=snippet,
-        error_message=None if ok else f"Telegram API HTTP {resp.status_code}: {snippet}",
+        error_message=err_msg,
     )
 
 

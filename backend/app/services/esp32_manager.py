@@ -205,6 +205,9 @@ class Esp32Session:
     board_revision: str = "auto"
     pmu_chip: str = ""
     firmware_version: str = ""
+    fw_seq: int | None = None
+    ota_pending_verify: bool | None = None
+    signed_ota_enforced: bool | None = None
     mac_address: str = ""
     local_ip: str = ""
     wifi_ssid: str = ""
@@ -427,6 +430,9 @@ class Esp32Manager:
                         last_seen_at timestamptz
                     );
                     CREATE INDEX IF NOT EXISTS esp32_node_phone_idx ON esp32_node (phone_id);
+                    ALTER TABLE esp32_node ADD COLUMN IF NOT EXISTS fw_seq integer;
+                    ALTER TABLE esp32_node ADD COLUMN IF NOT EXISTS ota_pending_verify boolean;
+                    ALTER TABLE esp32_node ADD COLUMN IF NOT EXISTS signed_ota_enforced boolean;
                     CREATE TABLE IF NOT EXISTS esp32_sim_archive (
                         id bigserial PRIMARY KEY,
                         node_id varchar(64) NOT NULL,
@@ -477,6 +483,7 @@ class Esp32Manager:
                     SELECT
                         n.node_id, n.label, n.phone_id, n.api_key_prefix,
                         n.board_revision, n.pmu_chip, n.firmware_version,
+                        n.fw_seq, n.ota_pending_verify, n.signed_ota_enforced,
                         n.mac_address, n.local_ip, n.wifi_ssid, n.wifi_rssi,
                         n.free_heap, n.uptime_sec, n.battery_mv, n.battery_pct,
                         n.charging, n.imei, n.imsi, n.iccid,
@@ -508,6 +515,9 @@ class Esp32Manager:
                     "board_revision": (sess.board_revision if sess and sess.board_revision != "auto" else r["board_revision"]) or "auto",
                     "pmu_chip": (sess.pmu_chip if sess and sess.pmu_chip else r["pmu_chip"]) or "",
                     "firmware_version": (sess.firmware_version if sess and sess.firmware_version else r["firmware_version"]) or "",
+                    "fw_seq": sess.fw_seq if (sess and sess.fw_seq is not None) else r.get("fw_seq"),
+                    "ota_pending_verify": sess.ota_pending_verify if (sess and sess.ota_pending_verify is not None) else r.get("ota_pending_verify"),
+                    "signed_ota_enforced": sess.signed_ota_enforced if (sess and sess.signed_ota_enforced is not None) else r.get("signed_ota_enforced"),
                     "mac_address": (sess.mac_address if sess and sess.mac_address else r["mac_address"]) or "",
                     "local_ip": (sess.local_ip if sess and sess.local_ip else r["local_ip"]) or "",
                     "wifi_ssid": (sess.wifi_ssid if sess and sess.wifi_ssid else r["wifi_ssid"]) or "",
@@ -2583,6 +2593,15 @@ class Esp32Manager:
             sess.pmu_chip = str(data["pmu_chip"])[:32]
         if data.get("firmware_version") is not None:
             sess.firmware_version = str(data["firmware_version"])[:32]
+        if data.get("fw_seq") is not None:
+            try:
+                sess.fw_seq = int(data["fw_seq"])
+            except (TypeError, ValueError):
+                pass
+        if data.get("ota_pending_verify") is not None:
+            sess.ota_pending_verify = bool(data["ota_pending_verify"])
+        if data.get("signed_ota_enforced") is not None:
+            sess.signed_ota_enforced = bool(data["signed_ota_enforced"])
         if data.get("mac_address") is not None:
             sess.mac_address = str(data["mac_address"])[:32]
         if data.get("local_ip") is not None:
@@ -2858,6 +2877,9 @@ class Esp32Manager:
                     SET board_revision = COALESCE(NULLIF(%s, 'auto'), n.board_revision),
                         pmu_chip = CASE WHEN %s <> '' THEN %s ELSE n.pmu_chip END,
                         firmware_version = CASE WHEN %s <> '' THEN %s ELSE n.firmware_version END,
+                        fw_seq = COALESCE(%s, n.fw_seq),
+                        ota_pending_verify = COALESCE(%s, n.ota_pending_verify),
+                        signed_ota_enforced = COALESCE(%s, n.signed_ota_enforced),
                         mac_address = CASE WHEN %s <> '' THEN %s ELSE n.mac_address END,
                         local_ip = CASE WHEN %s <> '' THEN %s ELSE n.local_ip END,
                         wifi_ssid = CASE WHEN %s <> '' THEN %s ELSE n.wifi_ssid END,
@@ -2880,6 +2902,9 @@ class Esp32Manager:
                         sess.pmu_chip,
                         sess.firmware_version,
                         sess.firmware_version,
+                        sess.fw_seq,
+                        sess.ota_pending_verify,
+                        sess.signed_ota_enforced,
                         sess.mac_address,
                         sess.mac_address,
                         sess.local_ip,

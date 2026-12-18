@@ -315,6 +315,9 @@ class NotificationService:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM notification_oauth_state WHERE expires_at < now()")
                 await cur.execute(
+                    "DELETE FROM esp32_sim_archive WHERE archived_at < now() - INTERVAL '90 days'"
+                )
+                await cur.execute(
                     "DELETE FROM notification_delivery WHERE created_at < now() - (%s * INTERVAL '1 day')",
                     (max(1, int(older_than_days)),),
                 )
@@ -906,8 +909,16 @@ class NotificationService:
                             new_status,
                             attempt_num,
                             result.http_status,
-                            result.error_message,
-                            result.response_snippet[:500] if result.response_snippet else None,
+                            (
+                                encrypt_sms_text(result.error_message[:500], table="notification_delivery")
+                                if result.error_message
+                                else None
+                            ),
+                            (
+                                encrypt_sms_text(result.response_snippet[:500], table="notification_delivery")
+                                if result.response_snippet
+                                else None
+                            ),
                             next_retry_at,
                             sent_at,
                             delivery_id,
@@ -1179,6 +1190,14 @@ class NotificationService:
         items = []
         for r in rows:
             item = dict(r)
+            if item.get("response_snippet"):
+                item["response_snippet"] = decrypt_sms_text_safe(
+                    item["response_snippet"], table="notification_delivery"
+                )
+            if item.get("error_message"):
+                item["error_message"] = decrypt_sms_text_safe(
+                    item["error_message"], table="notification_delivery"
+                )
             for dt_col in ("next_retry_at", "created_at", "sent_at"):
                 if item.get(dt_col):
                     item[dt_col] = item[dt_col].isoformat()
