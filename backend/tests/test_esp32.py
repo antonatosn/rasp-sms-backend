@@ -1390,8 +1390,8 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
         # Verify UPDATE esp32_node passes clear_sim_identity=True so DB stale IMSI/ICCID are overwritten
         update_call = mock_cur.execute.call_args_list[0]
         params = update_call.args[1]
-        assert params[19] is True and params[20] == ""  # clear_sim_identity + empty imsi
-        assert params[22] is True and params[23] == ""  # clear_iccid_identity + empty iccid
+        assert params[22] is True and params[23] == ""  # clear_sim_identity + empty imsi
+        assert params[25] is True and params[26] == ""  # clear_iccid_identity + empty iccid
 
         # Verify list_nodes returns live empty IMSI/ICCID even if DB row still had stale values
         db_row = {
@@ -1925,7 +1925,10 @@ def test_esp32_291_telemetry_and_cmd_queued():
                 "tcall-9",
                 {
                     "type": "hello",
-                    "firmware_version": "2.9.1-polish",
+                    "firmware_version": "2.9.5",
+                    "fw_seq": 20905,
+                    "ota_pending_verify": True,
+                    "signed_ota_enforced": True,
                     "stack_hwm_bytes": 2480,
                     "offline_reboots": 2,
                     "sms_quarantined_count": 1,
@@ -1937,6 +1940,9 @@ def test_esp32_291_telemetry_and_cmd_queued():
                 },
             )
             assert hb_res["ok"] is True
+            assert sess.fw_seq == 20905
+            assert sess.ota_pending_verify is True
+            assert sess.signed_ota_enforced is True
             assert sess.stack_hwm_bytes == 2480
             assert sess.offline_reboots == 2
             assert sess.sms_quarantined_count == 1
@@ -1959,6 +1965,43 @@ def test_esp32_291_telemetry_and_cmd_queued():
             assert sess.sms_config_error == ""
             assert sess.nvs_used_entries == 180
             assert sess.nvs_available_entries == 324
+
+        # V4: list_nodes surfaces fw_seq, ota_pending_verify, and signed_ota_enforced
+        v4_row = {
+            "node_id": "tcall-9",
+            "label": "tcall-9",
+            "phone_id": None,
+            "api_key_prefix": "tcall_9",
+            "board_revision": "v1.4",
+            "pmu_chip": "AXP192",
+            "firmware_version": "2.9.5",
+            "fw_seq": 20905,
+            "ota_pending_verify": True,
+            "signed_ota_enforced": True,
+            "mac_address": "",
+            "local_ip": "",
+            "wifi_ssid": "",
+            "wifi_rssi": None,
+            "free_heap": None,
+            "uptime_sec": None,
+            "battery_mv": None,
+            "battery_pct": None,
+            "charging": False,
+            "imei": "",
+            "imsi": "",
+            "iccid": "",
+            "created_at": None,
+            "last_seen_at": None,
+            "sim_label": None,
+            "sim_color": None,
+            "sim_active": None,
+        }
+        conn_cm_v4, _, _ = _make_mock_get_conn(fetchall_side_effect=[[v4_row]])
+        with patch("app.services.esp32_manager.get_conn", conn_cm_v4):
+            listed = await mgr.list_nodes()
+        assert listed[0]["fw_seq"] == 20905
+        assert listed[0]["ota_pending_verify"] is True
+        assert listed[0]["signed_ota_enforced"] is True
 
         # S2 & T3: result_unknown=True raises RuntimeError when raise_on_error=True,
         # AND normalizes to ok=False + error even when raise_on_error=False!

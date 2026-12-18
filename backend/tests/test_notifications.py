@@ -559,13 +559,15 @@ def test_telegram_and_jira_delivery():
             "app.services.notification_providers.httpx.AsyncClient",
             side_effect=lambda **kw: real_client(transport=transport, **kw),
         ):
-            # Telegram HTML escaping + topic thread
+            # Telegram HTML escaping + topic thread (V2: response_snippet never echoes SMS body)
             tg_res = await deliver_telegram(
                 {"chat_id": "-10012345", "message_thread_id": "77", "parse_mode": "HTML"},
                 {"bot_token": "123456:ABCDEF_token"},
                 ev,
             )
             assert tg_res.ok is True
+            assert tg_res.response_snippet.startswith("Telegram OK")
+            assert "Alert" not in tg_res.response_snippet
             url, body, _ = requests_seen[-1]
             assert url.endswith("/sendMessage")
             assert body["message_thread_id"] == 77

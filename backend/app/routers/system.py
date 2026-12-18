@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.auth import CurrentUser, require_admin
+from app.config import settings
 from app.db import get_conn
 from app.services.agent_manager import agent_manager
 from app.services.audit_service import extract_client_ip, list_security_events, record_security_event
@@ -95,6 +96,8 @@ async def system_overview(_: CurrentUser = Depends(require_admin)):
     modems_list = await agent_manager.list_modems()
 
     return {
+        "app_version": settings.app_version,
+        "git_sha": settings.app_git_sha or None,
         "sims": sims_out,
         "agents": agents_list,
         "modems": modems_list,

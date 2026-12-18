@@ -149,7 +149,7 @@ def test_encrypt_existing_sms_rows_migration_helper():
                 [],
                 # esp32_sim_archive (U1)
                 [{"id": 9, "raw_pdu": "00040A", "text_decoded": "Archived OTP 4242"}],
-                # notification_delivery (U9)
+                # notification_delivery (U9 & V2)
                 [
                     {
                         "id": 12,
@@ -157,6 +157,8 @@ def test_encrypt_existing_sms_rows_migration_helper():
                             "event_type": "sms.received",
                             "payload": {"sender": "+3069000000", "text": "Secret OTP 9999"},
                         },
+                        "response_snippet": '{"ok":true,"result":{"text":"Secret OTP 9999"}}',
+                        "error_message": None,
                     }
                 ],
             ]
@@ -182,10 +184,23 @@ def test_encrypt_existing_sms_rows_migration_helper():
         assert stats["esp32_sim_archive"] == 1
         assert stats["notification_delivery"] == 1
         assert mock_conn.commit.await_count == 1
+        # Verify V2: notification_delivery UPDATE encrypted response_snippet
+        nd_updates = [
+            call.args[1]
+            for call in mock_cur.execute.call_args_list
+            if "UPDATE notification_delivery" in str(call.args[0])
+        ]
+        assert len(nd_updates) == 1
+        assert "Secret OTP 9999" not in str(nd_updates[0][1])
+        assert str(nd_updates[0][1]).startswith("enc:v1:")
+        assert decrypt_sms_text_safe(nd_updates[0][1], table="notification_delivery") == (
+            '{"ok":true,"result":{"text":"Secret OTP 9999"}}'
+        )
 
-        # U9: notification_service encrypts text & sender in event_payload at storage time and decrypts on reload
-        from app.services.notification_providers import NotificationEvent
+        # U9 & V2: notification_service encrypts text & sender in event_payload AND response_snippet/error_message
+        from app.services.notification_providers import DeliveryResult, NotificationEvent
         from app.services.notification_service import (
+            NotificationService,
             _deserialize_stored_event,
             _serialize_event_payload_for_storage,
         )
@@ -203,6 +218,83 @@ def test_encrypt_existing_sms_rows_migration_helper():
         restored = _deserialize_stored_event(stored_json, fallback_event_type="sms.received", fallback_phone_id="1001")
         assert restored.payload["text"] == "Bank OTP 771122"
         assert restored.payload["sender"] == "+306912345678"
+
+        # Verify _attempt_delivery encrypts response_snippet/error_message and list_deliveries decrypts them
+        svc = NotificationService()
+        cur_v2 = MagicMock()
+        cur_v2.execute = AsyncMock()
+        cur_v2.fetchone = AsyncMock(return_value={"total": 1})
+        stored_rows: list[dict] = []
+
+        async def _capture_exec(sql, params=None):
+            if "UPDATE notification_delivery" in str(sql) and params:
+                assert "Bank OTP 771122" not in str(params[3])
+                assert "Bank OTP 771122" not in str(params[4])
+                assert str(params[4]).startswith("enc:v1:")
+                stored_rows.append(
+                    {
+                        "id": 99,
+                        "channel_id": 1,
+                        "channel_name": "TG",
+                        "channel_type": "telegram",
+                        "event_type": "sms.received",
+                        "phone_id": "1001",
+                        "status": params[0],
+                        "attempts": params[1],
+                        "max_attempts": 1,
+                        "http_status": params[2],
+                        "error_message": params[3],
+                        "response_snippet": params[4],
+                        "next_retry_at": None,
+                        "created_at": None,
+                        "sent_at": None,
+                    }
+                )
+
+        cur_v2.execute.side_effect = _capture_exec
+        cur_v2.fetchall = AsyncMock(side_effect=lambda: stored_rows)
+
+        class _CurCM2:
+            async def __aenter__(self):
+                return cur_v2
+
+            async def __aexit__(self, *args):
+                return False
+
+        conn_v2 = MagicMock()
+        conn_v2.cursor = lambda: _CurCM2()
+        conn_v2.commit = AsyncMock()
+
+        class _ConnCM2:
+            async def __aenter__(self):
+                return conn_v2
+
+            async def __aexit__(self, *args):
+                return False
+
+        with (
+            patch("app.services.notification_service.get_conn", lambda: _ConnCM2()),
+            patch(
+                "app.services.notification_service.deliver_to_provider",
+                new_callable=AsyncMock,
+                return_value=DeliveryResult(
+                    ok=False,
+                    http_status=400,
+                    response_snippet="Echo Bank OTP 771122",
+                    error_message="HTTP 400: Echo Bank OTP 771122",
+                ),
+            ),
+        ):
+            await svc._attempt_delivery(
+                99,
+                {"id": 1, "channel_type": "webhook", "config": {}, "secret_config_enc": ""},
+                ev,
+                current_attempts=0,
+                max_attempts=1,
+            )
+            listed = await svc.list_deliveries(channel_id=1)
+        assert listed["items"][0]["response_snippet"] == "Echo Bank OTP 771122"
+        assert listed["items"][0]["error_message"] == "HTTP 400: Echo Bank OTP 771122"
 
     with patch.object(settings, "sms_encryption_key", key):
         reset_sms_crypto_cache()
