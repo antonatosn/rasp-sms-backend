@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -161,6 +162,8 @@ async def encrypt_existing_sms_rows(conn: Any) -> dict[str, int]:
         "outbound_message": 0,
         "outbox": 0,
         "outbox_multipart": 0,
+        "esp32_sim_archive": 0,
+        "notification_delivery": 0,
     }
 
     async with conn.cursor() as cur:
@@ -237,6 +240,49 @@ async def encrypt_existing_sms_rows(conn: Any) -> dict[str, int]:
                     (new_td, new_raw_t, row["ID"], row["SequencePosition"]),
                 )
                 stats["outbox_multipart"] += 1
+
+        # 5. esp32_sim_archive (U1: encrypt both raw_pdu and text_decoded)
+        await cur.execute("SELECT id, raw_pdu, text_decoded FROM esp32_sim_archive")
+        for row in await cur.fetchall():
+            raw_p = row["raw_pdu"] or ""
+            td = row["text_decoded"] or ""
+            new_p = encrypt_sms_text(raw_p, table="esp32_sim_archive") if (raw_p and not is_encrypted_value(raw_p)) else raw_p
+            new_td = encrypt_sms_text(td, table="esp32_sim_archive") if (td and not is_encrypted_value(td)) else td
+            if new_p != raw_p or new_td != td:
+                await cur.execute(
+                    "UPDATE esp32_sim_archive SET raw_pdu = %s, text_decoded = %s WHERE id = %s",
+                    (new_p, new_td, row["id"]),
+                )
+                stats["esp32_sim_archive"] += 1
+
+        # 6. notification_delivery (U9: encrypt payload text & sender in stored event_payload)
+        await cur.execute("SELECT id, event_payload FROM notification_delivery")
+        for row in await cur.fetchall():
+            blob = row["event_payload"]
+            if isinstance(blob, str):
+                try:
+                    blob = json.loads(blob)
+                except Exception:
+                    continue
+            if not isinstance(blob, dict):
+                continue
+            payload = blob.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            changed = False
+            new_payload = dict(payload)
+            for field in ("text", "sender"):
+                val = new_payload.get(field)
+                if isinstance(val, str) and val and not is_encrypted_value(val):
+                    new_payload[field] = encrypt_sms_text(val, table="notification_delivery")
+                    changed = True
+            if changed:
+                new_blob = {**blob, "payload": new_payload}
+                await cur.execute(
+                    "UPDATE notification_delivery SET event_payload = %s::jsonb WHERE id = %s",
+                    (json.dumps(new_blob, default=str), row["id"]),
+                )
+                stats["notification_delivery"] += 1
 
         await conn.commit()
     return stats

@@ -17,7 +17,7 @@ from fastapi import WebSocket
 from app.db import get_conn
 from app.services.events import hub
 from app.services.notification_service import notification_service
-from app.services.sms_crypto import encrypt_sms_text
+from app.services.sms_crypto import decrypt_sms_text_safe, encrypt_sms_text
 from app.services.multipart import (
     decode_deliver_pdu,
     is_gsm7,
@@ -31,6 +31,16 @@ logger = logging.getLogger("sms.esp32_manager")
 NODE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{2,64}$")
 PHONE_ID_RE = re.compile(r"^[0-9A-Za-z_+-]{2,32}$")
 HTTP_ONLINE_WINDOW_SEC = 65.0
+SIM_ARCHIVE_RETENTION_DAYS = 90
+
+
+def _fnv1a32_hex(text: str) -> str:
+    """Compute 32-bit FNV-1a lowercase 8-hex digest matching firmware pdu_core::fnv1a32 (U7)."""
+    h = 2166136261
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 16777619) & 0xFFFFFFFF
+    return f"{h:08x}"
 
 # Carrier "show my number" USSD codes by MCC+MNC or operator keyword
 CARRIER_MSISDN_USSD_CODES: dict[str, list[str]] = {
@@ -2240,7 +2250,7 @@ class Esp32Manager:
         *,
         phone_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Persist undelivered SIM PDUs into esp32_sim_archive before confirmed deletion (no PDU PII in logs)."""
+        """Persist undelivered SIM PDUs (encrypted when SMS_ENCRYPTION_KEY is set) after verifying FNV-1a hash (U1, U7)."""
         safe_id = str(node_id or "").replace("\r", "").replace("\n", "").strip()[:64]
         sess = self.sessions.get(node_id)
         eff_pid = phone_id or (sess.phone_id if sess is not None else None)
@@ -2253,20 +2263,33 @@ class Esp32Manager:
             idx = item.get("index")
             pdu_hash = str(item.get("pdu_hash") or "").strip().lower()[:16]
             pdu_hex = str(item.get("pdu") or "").replace("\r", "").replace("\n", "").strip()[:512]
-            if idx is None or not pdu_hash:
+            if idx is None or not pdu_hash or not pdu_hex:
                 continue
             slot_i = int(idx)
+            # U7: Verify stored PDU actually hashes to pdu_hash before confirming deletion
+            computed_hash = _fnv1a32_hex(pdu_hex)
+            if computed_hash != pdu_hash:
+                logger.warning(
+                    "ESP32 %s flush_sim skipped confirm for slot=%d: PDU hash mismatch (claimed=%s computed=%s)",
+                    safe_id,
+                    slot_i,
+                    pdu_hash,
+                    computed_hash,
+                )
+                continue
             sender = ""
             text_decoded = ""
-            if pdu_hex:
-                try:
-                    decoded = decode_deliver_pdu(pdu_hex)
-                    if decoded:
-                        sender = str(decoded.get("sender") or "").strip()[:64]
-                        text_decoded = str(decoded.get("text") or "")
-                except Exception:
-                    pass
-            rows_to_store.append((safe_id, eff_pid, slot_i, pdu_hash, pdu_hex, sender, text_decoded))
+            try:
+                decoded = decode_deliver_pdu(pdu_hex)
+                if decoded:
+                    sender = str(decoded.get("sender") or "").strip()[:64]
+                    text_decoded = str(decoded.get("text") or "")
+            except Exception:
+                pass
+            # U1: Encrypt both raw_pdu and text_decoded at rest when SMS_ENCRYPTION_KEY is configured
+            enc_pdu = encrypt_sms_text(pdu_hex, table="esp32_sim_archive")
+            enc_text = encrypt_sms_text(text_decoded, table="esp32_sim_archive")
+            rows_to_store.append((safe_id, eff_pid, slot_i, pdu_hash, enc_pdu, sender, enc_text))
             confirm.append({"index": slot_i, "pdu_hash": pdu_hash})
 
         if not rows_to_store:
@@ -2285,6 +2308,10 @@ class Esp32Manager:
                         """,
                         row,
                     )
+                await cur.execute(
+                    "DELETE FROM esp32_sim_archive WHERE archived_at < now() - (%s || ' days')::interval",
+                    (str(SIM_ARCHIVE_RETENTION_DAYS),),
+                )
             await conn.commit()
 
         logger.warning(
@@ -2294,6 +2321,67 @@ class Esp32Manager:
             ", ".join(f"slot={c['index']} hash={c['pdu_hash']}" for c in confirm),
         )
         return confirm
+
+    async def list_sim_archive(
+        self,
+        node_id: str | None = None,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """List & decrypt recovered SIM PDUs from esp32_sim_archive (U2) and prune rows past retention."""
+        lim = max(1, min(500, int(limit)))
+        off = max(0, int(offset))
+        nid = str(node_id).strip() if node_id else None
+        async with get_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM esp32_sim_archive WHERE archived_at < now() - (%s || ' days')::interval",
+                    (str(SIM_ARCHIVE_RETENTION_DAYS),),
+                )
+                await cur.execute(
+                    """
+                    SELECT count(*) AS total
+                    FROM esp32_sim_archive
+                    WHERE (%s::text IS NULL OR node_id = %s)
+                    """,
+                    (nid, nid),
+                )
+                total = int((await cur.fetchone())["total"])
+                await cur.execute(
+                    """
+                    SELECT id, node_id, phone_id, sim_slot, pdu_hash, raw_pdu, sender, text_decoded, source, archived_at
+                    FROM esp32_sim_archive
+                    WHERE (%s::text IS NULL OR node_id = %s)
+                    ORDER BY archived_at DESC, id DESC
+                    LIMIT %s OFFSET %s
+                    """,
+                    (nid, nid, lim, off),
+                )
+                rows = await cur.fetchall()
+            await conn.commit()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["raw_pdu"] = decrypt_sms_text_safe(item.get("raw_pdu"), table="esp32_sim_archive")
+            item["text_decoded"] = decrypt_sms_text_safe(item.get("text_decoded"), table="esp32_sim_archive")
+            if item.get("archived_at"):
+                item["archived_at"] = item["archived_at"].isoformat()
+            items.append(item)
+        return {"total": total, "limit": lim, "offset": off, "retention_days": SIM_ARCHIVE_RETENTION_DAYS, "items": items}
+
+    async def delete_sim_archive_entry(self, node_id: str, archive_id: int) -> bool:
+        """Delete a single archived SIM PDU row by node_id + id (U2)."""
+        async with get_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM esp32_sim_archive WHERE id = %s AND node_id = %s RETURNING id",
+                    (int(archive_id), str(node_id).strip()),
+                )
+                row = await cur.fetchone()
+            await conn.commit()
+        return row is not None
 
     async def flush_sim_via_node(
         self,

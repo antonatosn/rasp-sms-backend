@@ -94,7 +94,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Multi-SIM SMS Gateway Manager",
-    version="2.0.0",
+    version=settings.app_version,
     docs_url="/api/docs",
     openapi_url="/api/openapi.json",
     lifespan=lifespan,
@@ -142,4 +142,7 @@ app.include_router(notifications.router)
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok"}
+    out = {"status": "ok", "version": settings.app_version}
+    if settings.app_git_sha:
+        out["git_sha"] = settings.app_git_sha
+    return out

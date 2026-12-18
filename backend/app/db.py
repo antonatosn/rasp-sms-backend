@@ -13,8 +13,9 @@ async def init_db_pool() -> AsyncConnectionPool:
     global pool
     pool = AsyncConnectionPool(
         conninfo=settings.database_url,
-        min_size=1,
-        max_size=10,
+        min_size=settings.db_pool_min_size,
+        max_size=settings.db_pool_max_size,
+        max_idle=settings.db_pool_max_idle,
         kwargs={"row_factory": dict_row, "autocommit": False},
         open=False,
     )

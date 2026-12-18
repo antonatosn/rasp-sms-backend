@@ -40,6 +40,27 @@ async def list_sims(user: CurrentUser = Depends(get_current_user)):
         async with conn.cursor() as cur:
             await cur.execute(
                 """
+                WITH inbox_stats AS (
+                    SELECT
+                        m.phone_id,
+                        count(*) FILTER (WHERE m.read_at IS NULL) AS unread_count,
+                        count(*) AS inbox_count
+                    FROM inbox_meta m
+                    JOIN inbox i ON i."ID" = m.inbox_id
+                    WHERE m.deleted_in_ui = false
+                      AND (i."TextDecoded" <> '' OR i."UDH" = '')
+                      AND (%s OR m.phone_id = ANY(%s))
+                    GROUP BY m.phone_id
+                ),
+                outbound_stats AS (
+                    SELECT
+                        o.phone_id,
+                        count(*) AS sent_count
+                    FROM outbound_message o
+                    WHERE o.deleted_in_ui = false
+                      AND (%s OR o.phone_id = ANY(%s))
+                    GROUP BY o.phone_id
+                )
                 SELECT
                     s.phone_id,
                     s.label,
@@ -58,29 +79,9 @@ async def list_sims(user: CurrentUser = Depends(get_current_user)):
                     p."UpdatedInDB" AS last_seen,
                     p."TimeOut" AS timeout_at,
                     (p."TimeOut" IS NOT NULL AND p."TimeOut" >= LOCALTIMESTAMP(0) - INTERVAL '60 seconds') AS online,
-                    (
-                        SELECT count(*)
-                        FROM inbox_meta m
-                        JOIN inbox i ON i."ID" = m.inbox_id
-                        WHERE m.phone_id = s.phone_id
-                          AND m.read_at IS NULL
-                          AND m.deleted_in_ui = false
-                          AND (i."TextDecoded" <> '' OR i."UDH" = '')
-                    ) AS unread_count,
-                    (
-                        SELECT count(*)
-                        FROM inbox_meta m
-                        JOIN inbox i ON i."ID" = m.inbox_id
-                        WHERE m.phone_id = s.phone_id
-                          AND m.deleted_in_ui = false
-                          AND (i."TextDecoded" <> '' OR i."UDH" = '')
-                    ) AS inbox_count,
-                    (
-                        SELECT count(*)
-                        FROM outbound_message o
-                        WHERE o.phone_id = s.phone_id
-                          AND o.deleted_in_ui = false
-                    ) AS sent_count
+                    COALESCE(ist.unread_count, 0) AS unread_count,
+                    COALESCE(ist.inbox_count, 0) AS inbox_count,
+                    COALESCE(ost.sent_count, 0) AS sent_count
                 FROM sim s
                 LEFT JOIN LATERAL (
                     SELECT *
@@ -89,10 +90,19 @@ async def list_sims(user: CurrentUser = Depends(get_current_user)):
                     ORDER BY p."UpdatedInDB" DESC
                     LIMIT 1
                 ) p ON true
+                LEFT JOIN inbox_stats ist ON ist.phone_id = s.phone_id
+                LEFT JOIN outbound_stats ost ON ost.phone_id = s.phone_id
                 WHERE (%s OR s.phone_id = ANY(%s))
                 ORDER BY s.active DESC, s.phone_id ASC
                 """,
-                (user.is_admin, user.allowed_sims),
+                (
+                    user.is_admin,
+                    user.allowed_sims,
+                    user.is_admin,
+                    user.allowed_sims,
+                    user.is_admin,
+                    user.allowed_sims,
+                ),
             )
             rows = await cur.fetchall()
 
