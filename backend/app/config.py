@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     notification_encryption_key: str = ""
     sms_encryption_key: str = ""
     public_base_url: str = ""
+    db_pool_min_size: int = 1
+    db_pool_max_size: int = 6
+    db_pool_max_idle: float = 300.0
+    app_version: str = "1.2.2"
+    app_git_sha: str = ""
 
 
 settings = Settings()

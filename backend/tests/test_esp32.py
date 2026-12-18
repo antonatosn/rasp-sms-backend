@@ -626,6 +626,35 @@ def test_esp32_and_sims_hardware_routers():
         assert r_fl2.json()["result"]["archived"] == 1
         mock_fl2.assert_awaited_once_with(node_id="n1", force=True)
 
+    # U2: Admin SIM archive list & delete routes
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "list_sim_archive",
+        new_callable=AsyncMock,
+        return_value={
+            "total": 1,
+            "limit": 100,
+            "offset": 0,
+            "retention_days": 90,
+            "items": [{"id": 7, "node_id": "n1", "sim_slot": 3, "pdu_hash": "1234abcd", "text_decoded": "Hello"}],
+        },
+    ):
+        r_arc = client.get("/api/esp32/nodes/n1/sim-archive")
+        assert r_arc.status_code == 200
+        assert r_arc.json()["total"] == 1
+        assert r_arc.json()["items"][0]["text_decoded"] == "Hello"
+
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "delete_sim_archive_entry",
+        new_callable=AsyncMock,
+        side_effect=[True, False],
+    ):
+        r_del_ok = client.delete("/api/esp32/nodes/n1/sim-archive/7")
+        assert r_del_ok.status_code == 200
+        assert r_del_ok.json()["deleted_id"] == 7
+        assert client.delete("/api/esp32/nodes/n1/sim-archive/999").status_code == 404
+
     with patch.object(
         esp32_router_mod.esp32_manager,
         "dispatch_command",
@@ -1971,11 +2000,20 @@ def test_esp32_291_telemetry_and_cmd_queued():
         sess.node_id = "tcall-9"
         mgr.sessions["tcall-9"] = sess
 
-        # S4, T2 & T4: Two-phase confirmed flush_sim persists remaining[] into esp32_sim_archive (no PII in logs)
-        # before sending confirm=[{index, pdu_hash}]
+        # S4, T2, T4, U1, U2 & U7: Two-phase confirmed flush_sim verifies FNV-1a PDU hash (U7),
+        # encrypts raw_pdu + text_decoded when SMS_ENCRYPTION_KEY is set (U1), logs zero PII,
+        # persists into esp32_sim_archive before sending confirm=[{index, pdu_hash}], and decrypts via list_sim_archive (U2).
+        from app.config import settings as app_settings
+        from app.services.esp32_manager import _fnv1a32_hex
+        from app.services.sms_crypto import generate_sms_encryption_key, is_encrypted_value, reset_sms_crypto_cache
+
         calls: list[dict[str, Any]] = []
         # Valid GSM-7 DELIVER PDU (sender "+306912345678" / text "Hello")
         sample_pdu = "00040C9103962143658700006221412100008005C8329BFD06"
+        sample_hash = _fnv1a32_hex(sample_pdu)
+        short_pdu = "00040A"
+        short_hash = _fnv1a32_hex(short_pdu)
+
         async def _send_flush(env):
             calls.append(env)
             if not env.get("force"):
@@ -1988,11 +2026,16 @@ def test_esp32_291_telemetry_and_cmd_queued():
                         "deleted": 1,
                         "sim_used": 1,
                         "sim_size": 30,
-                        "remaining": [{"index": 3, "pdu": sample_pdu, "pdu_hash": "deadbeef"}],
+                        "remaining": [
+                            {"index": 3, "pdu": sample_pdu, "pdu_hash": sample_hash},
+                            # U7: mismatched hash & empty PDU must be rejected and NOT confirmed
+                            {"index": 4, "pdu": sample_pdu, "pdu_hash": "00000000"},
+                            {"index": 5, "pdu": "", "pdu_hash": "deadbeef"},
+                        ],
                     },
                 )
             else:
-                assert env.get("confirm") == [{"index": 3, "pdu_hash": "deadbeef"}]
+                assert env.get("confirm") == [{"index": 3, "pdu_hash": sample_hash}]
                 await mgr.handle_node_event(
                     "tcall-9",
                     {
@@ -2009,21 +2052,63 @@ def test_esp32_291_telemetry_and_cmd_queued():
                     },
                 )
         ws.send_json = AsyncMock(side_effect=_send_flush)
+        enc_key = generate_sms_encryption_key()
         conn_cm_arch, mock_conn_arch, mock_cur_arch = _make_mock_get_conn()
         with (
+            patch.object(app_settings, "sms_encryption_key", enc_key),
             patch("app.services.esp32_manager.get_conn", conn_cm_arch),
             patch("app.services.esp32_manager.logger.warning") as mock_warn,
         ):
+            reset_sms_crypto_cache()
             flushed = await mgr.flush_sim_via_node("tcall-9", force=True)
+            arch_calls = [c for c in mock_cur_arch.execute.await_args_list if "INSERT INTO esp32_sim_archive" in str(c.args[0])]
+            assert len(arch_calls) == 1
+            stored_pdu = arch_calls[0].args[1][4]
+            stored_text = arch_calls[0].args[1][6]
+            assert is_encrypted_value(stored_pdu)
+            assert is_encrypted_value(stored_text)
+            assert sample_pdu not in stored_pdu
+            assert "Hello" not in stored_text
+
+            # U2: list_sim_archive decrypts stored raw_pdu and text_decoded transparently
+            conn_cm_list, _, _ = _make_mock_get_conn(
+                fetchone_side_effect=[{"total": 1}],
+                fetchall_side_effect=[
+                    [
+                        {
+                            "id": 1,
+                            "node_id": "tcall-9",
+                            "phone_id": None,
+                            "sim_slot": 3,
+                            "pdu_hash": sample_hash,
+                            "raw_pdu": stored_pdu,
+                            "sender": "+306912345678",
+                            "text_decoded": stored_text,
+                            "source": "flush_sim_recovered",
+                            "archived_at": datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc),
+                        }
+                    ]
+                ],
+            )
+            with patch("app.services.esp32_manager.get_conn", conn_cm_list):
+                listed = await mgr.list_sim_archive("tcall-9")
+            assert listed["total"] == 1
+            assert listed["items"][0]["raw_pdu"] == sample_pdu
+            assert listed["items"][0]["text_decoded"] == "Hello"
+            assert listed["retention_days"] == 90
+
+            # U2: delete_sim_archive_entry
+            conn_cm_del_a, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"id": 1}, None])
+            with patch("app.services.esp32_manager.get_conn", conn_cm_del_a):
+                assert await mgr.delete_sim_archive_entry("tcall-9", 1) is True
+                assert await mgr.delete_sim_archive_entry("tcall-9", 999) is False
+        reset_sms_crypto_cache()
+
         assert len(calls) == 2
         assert mock_conn_arch.commit.called
-        arch_calls = [c for c in mock_cur_arch.execute.await_args_list if "esp32_sim_archive" in str(c.args[0])]
-        assert len(arch_calls) == 1
-        assert arch_calls[0].args[1][4] == sample_pdu
-        assert arch_calls[0].args[1][6] == "Hello"
         # Ensure raw PDU / decoded text PII never leaks into application logs
         warn_text = " ".join(str(a) for call in mock_warn.call_args_list for a in call.args)
-        assert "deadbeef" in warn_text
+        assert sample_hash in warn_text
         assert sample_pdu not in warn_text
         assert "Hello" not in warn_text
         assert flushed == {
@@ -2046,7 +2131,7 @@ def test_esp32_291_telemetry_and_cmd_queued():
                         "deleted": 0,
                         "sim_used": 2,
                         "sim_size": 30,
-                        "remaining": [{"index": 3, "pdu": "00040A", "pdu_hash": "deadbeef"}],
+                        "remaining": [{"index": 3, "pdu": short_pdu, "pdu_hash": short_hash}],
                     },
                 )
             else:
@@ -2086,7 +2171,7 @@ def test_esp32_291_telemetry_and_cmd_queued():
                         "deleted": 0,
                         "sim_used": 2,
                         "sim_size": 30,
-                        "remaining": [{"index": 3, "pdu": "00040A", "pdu_hash": "deadbeef"}],
+                        "remaining": [{"index": 3, "pdu": short_pdu, "pdu_hash": short_hash}],
                     },
                 )
             else:

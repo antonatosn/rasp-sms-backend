@@ -460,7 +460,9 @@ def test_routers_auth_users_sims_messages_and_health():
             # 0. Health check
             r_health = client.get("/api/health")
             assert r_health.status_code == 200
-            assert r_health.json() == {"status": "ok"}
+            h_json = r_health.json()
+            assert h_json["status"] == "ok"
+            assert "version" in h_json
 
             # 1. Test auth helpers & ensure_initial_admin when user doesn't exist
             assert verify_password(hash_password("secret123"), "wrongpass") is False

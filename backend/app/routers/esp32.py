@@ -313,6 +313,28 @@ async def api_send_esp32_command(
         raise HTTPException(status_code=503, detail=str(exc))
 
 
+@router.get("/nodes/{node_id}/sim-archive")
+async def api_list_esp32_sim_archive(
+    node_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _: CurrentUser = Depends(require_admin),
+):
+    return await esp32_manager.list_sim_archive(node_id=node_id, limit=limit, offset=offset)
+
+
+@router.delete("/nodes/{node_id}/sim-archive/{archive_id}")
+async def api_delete_esp32_sim_archive_entry(
+    node_id: str,
+    archive_id: int,
+    _: CurrentUser = Depends(require_admin),
+):
+    deleted = await esp32_manager.delete_sim_archive_entry(node_id=node_id, archive_id=archive_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Archive entry {archive_id} not found for node '{node_id}'")
+    return {"ok": True, "node_id": node_id, "deleted_id": archive_id}
+
+
 @router.post("/nodes/{node_id}/ota-upload")
 async def api_upload_esp32_ota_bin(
     node_id: str,

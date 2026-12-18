@@ -162,6 +162,7 @@ class SimModemWorker:
 
         async with get_conn() as conn:
             async with conn.cursor() as cur:
+                await cur.execute("SET LOCAL synchronous_commit = off")
                 await cur.execute(
                     'DELETE FROM phones WHERE "ID" = %s AND "IMEI" <> %s',
                     (self.phone_id, imei),

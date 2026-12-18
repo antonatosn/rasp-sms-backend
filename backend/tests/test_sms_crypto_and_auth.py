@@ -147,6 +147,18 @@ def test_encrypt_existing_sms_rows_migration_helper():
                 [],
                 # outbox_multipart
                 [],
+                # esp32_sim_archive (U1)
+                [{"id": 9, "raw_pdu": "00040A", "text_decoded": "Archived OTP 4242"}],
+                # notification_delivery (U9)
+                [
+                    {
+                        "id": 12,
+                        "event_payload": {
+                            "event_type": "sms.received",
+                            "payload": {"sender": "+3069000000", "text": "Secret OTP 9999"},
+                        },
+                    }
+                ],
             ]
         )
 
@@ -167,7 +179,30 @@ def test_encrypt_existing_sms_rows_migration_helper():
         assert stats["sentitems"] == 1
         assert stats["sentitems_raw_text_cleared"] == 1
         assert stats["outbound_message"] == 1
+        assert stats["esp32_sim_archive"] == 1
+        assert stats["notification_delivery"] == 1
         assert mock_conn.commit.await_count == 1
+
+        # U9: notification_service encrypts text & sender in event_payload at storage time and decrypts on reload
+        from app.services.notification_providers import NotificationEvent
+        from app.services.notification_service import (
+            _deserialize_stored_event,
+            _serialize_event_payload_for_storage,
+        )
+
+        ev = NotificationEvent(
+            event_type="sms.received",
+            phone_id="1001",
+            sim_label="SIM 1",
+            payload={"sender": "+306912345678", "text": "Bank OTP 771122"},
+        )
+        stored_json = _serialize_event_payload_for_storage(ev)
+        assert "Bank OTP 771122" not in stored_json
+        assert "+306912345678" not in stored_json
+        assert "enc:v1:" in stored_json
+        restored = _deserialize_stored_event(stored_json, fallback_event_type="sms.received", fallback_phone_id="1001")
+        assert restored.payload["text"] == "Bank OTP 771122"
+        assert restored.payload["sender"] == "+306912345678"
 
     with patch.object(settings, "sms_encryption_key", key):
         reset_sms_crypto_cache()

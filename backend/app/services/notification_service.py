@@ -10,6 +10,7 @@ import secrets as py_secrets
 from typing import Any
 
 from app.db import get_conn
+from app.services.sms_crypto import decrypt_sms_text_safe, encrypt_sms_text
 from app.services.notification_crypto import (
     CHANNEL_TYPES,
     EMAIL_CHANNEL_TYPES,
@@ -43,6 +44,49 @@ RETRY_BACKOFF_SECONDS: tuple[int, ...] = (15, 60, 300, 900)
 RETRY_POLL_INTERVAL_SECONDS = 10.0
 OAUTH_STATE_TTL_MINUTES = 10
 DELIVERY_RETENTION_DAYS = 30
+
+
+def _serialize_event_payload_for_storage(event: NotificationEvent) -> str:
+    """Serialize NotificationEvent for DB storage, encrypting SMS text & sender when SMS_ENCRYPTION_KEY is set (U9)."""
+    stored_payload = dict(event.payload or {})
+    for field in ("text", "sender"):
+        val = stored_payload.get(field)
+        if isinstance(val, str) and val:
+            stored_payload[field] = encrypt_sms_text(val, table="notification_delivery")
+    return json.dumps(
+        {
+            "event_type": event.event_type,
+            "phone_id": event.phone_id,
+            "sim_label": event.sim_label,
+            "timestamp": event.timestamp,
+            "payload": stored_payload,
+        },
+        default=str,
+    )
+
+
+def _deserialize_stored_event(
+    blob: Any,
+    *,
+    fallback_event_type: str,
+    fallback_phone_id: str | None,
+) -> NotificationEvent:
+    """Deserialize stored notification_delivery.event_payload, transparently decrypting SMS text & sender (U9)."""
+    if isinstance(blob, str):
+        blob = json.loads(blob)
+    blob = blob if isinstance(blob, dict) else {}
+    payload = dict(blob.get("payload") or {})
+    for field in ("text", "sender"):
+        val = payload.get(field)
+        if isinstance(val, str) and val:
+            payload[field] = decrypt_sms_text_safe(val, table="notification_delivery")
+    return NotificationEvent(
+        event_type=str(blob.get("event_type") or fallback_event_type),
+        phone_id=blob.get("phone_id") or fallback_phone_id,
+        sim_label=str(blob.get("sim_label") or ""),
+        payload=payload,
+        timestamp=str(blob.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+    )
 
 
 def _hash_oauth_state(raw_state: str) -> str:
@@ -749,16 +793,7 @@ class NotificationService:
             return 0
 
         delivery_jobs: list[tuple[int, dict[str, Any]]] = []
-        event_blob = json.dumps(
-            {
-                "event_type": event.event_type,
-                "phone_id": event.phone_id,
-                "sim_label": event.sim_label,
-                "timestamp": event.timestamp,
-                "payload": event.payload,
-            },
-            default=str,
-        )
+        event_blob = _serialize_event_payload_for_storage(event)
 
         async with get_conn() as conn:
             async with conn.cursor() as cur:
@@ -947,16 +982,10 @@ class NotificationService:
 
         processed = 0
         for r in rows:
-            blob = r.get("event_payload")
-            if isinstance(blob, str):
-                blob = json.loads(blob)
-            blob = blob if isinstance(blob, dict) else {}
-            ev = NotificationEvent(
-                event_type=str(blob.get("event_type") or r["event_type"]),
-                phone_id=blob.get("phone_id") or r.get("phone_id"),
-                sim_label=str(blob.get("sim_label") or ""),
-                payload=dict(blob.get("payload") or {}),
-                timestamp=str(blob.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+            ev = _deserialize_stored_event(
+                r.get("event_payload"),
+                fallback_event_type=str(r["event_type"]),
+                fallback_phone_id=r.get("phone_id"),
             )
             await self._attempt_delivery(
                 int(r["delivery_id"]),
@@ -1003,15 +1032,7 @@ class NotificationService:
             sim_label=sim_label,
             payload=sample_payload,
         )
-        event_blob = json.dumps(
-            {
-                "event_type": event.event_type,
-                "phone_id": event.phone_id,
-                "sim_label": event.sim_label,
-                "timestamp": event.timestamp,
-                "payload": event.payload,
-            }
-        )
+        event_blob = _serialize_event_payload_for_storage(event)
 
         async with get_conn() as conn:
             async with conn.cursor() as cur:
@@ -1063,16 +1084,10 @@ class NotificationService:
         if not row:
             raise ValueError("Delivery record not found")
         row = dict(row)
-        blob = row.get("event_payload")
-        if isinstance(blob, str):
-            blob = json.loads(blob)
-        blob = blob if isinstance(blob, dict) else {}
-        ev = NotificationEvent(
-            event_type=str(blob.get("event_type") or row["event_type"]),
-            phone_id=blob.get("phone_id") or row.get("phone_id"),
-            sim_label=str(blob.get("sim_label") or ""),
-            payload=dict(blob.get("payload") or {}),
-            timestamp=str(blob.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+        ev = _deserialize_stored_event(
+            row.get("event_payload"),
+            fallback_event_type=str(row["event_type"]),
+            fallback_phone_id=row.get("phone_id"),
         )
         new_max = max(int(row["max_attempts"]), int(row["attempts"]) + 1)
         result = await self._attempt_delivery(
