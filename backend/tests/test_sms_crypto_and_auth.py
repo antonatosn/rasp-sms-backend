@@ -126,7 +126,7 @@ def test_python_fuzzy_search_matches_greek_homoglyphs_and_typos():
     assert matched3 is False
 
 
-def test_encrypt_existing_sms_rows_migration_helper():
+def test_encrypt_existing_sms_rows_migration_helper(caplog):
     key = generate_sms_encryption_key()
 
     async def _run():
@@ -225,6 +225,7 @@ def test_encrypt_existing_sms_rows_migration_helper():
         cur_v2.execute = AsyncMock()
         cur_v2.fetchone = AsyncMock(return_value={"total": 1})
         stored_rows: list[dict] = []
+        channel_updates: list[tuple] = []
 
         async def _capture_exec(sql, params=None):
             if "UPDATE notification_delivery" in str(sql) and params:
@@ -250,6 +251,8 @@ def test_encrypt_existing_sms_rows_migration_helper():
                         "sent_at": None,
                     }
                 )
+            elif "UPDATE notification_channel" in str(sql) and params:
+                channel_updates.append(params)
 
         cur_v2.execute.side_effect = _capture_exec
         cur_v2.fetchall = AsyncMock(side_effect=lambda: stored_rows)
@@ -272,7 +275,10 @@ def test_encrypt_existing_sms_rows_migration_helper():
             async def __aexit__(self, *args):
                 return False
 
+        import logging
+
         with (
+            caplog.at_level(logging.WARNING, logger="sms.notifications"),
             patch("app.services.notification_service.get_conn", lambda: _ConnCM2()),
             patch(
                 "app.services.notification_service.deliver_to_provider",
@@ -295,6 +301,12 @@ def test_encrypt_existing_sms_rows_migration_helper():
             listed = await svc.list_deliveries(channel_id=1)
         assert listed["items"][0]["response_snippet"] == "Echo Bank OTP 771122"
         assert listed["items"][0]["error_message"] == "HTTP 400: Echo Bank OTP 771122"
+        # W2: notification_channel.last_error and warning logs must never contain raw echoed SMS body
+        assert len(channel_updates) == 1
+        assert channel_updates[0][1] == "webhook delivery failed (HTTP 400)"
+        assert "Bank OTP 771122" not in str(channel_updates[0][1])
+        assert any("webhook delivery failed (HTTP 400)" in rec.message for rec in caplog.records)
+        assert all("Bank OTP 771122" not in rec.message for rec in caplog.records)
 
     with patch.object(settings, "sms_encryption_key", key):
         reset_sms_crypto_cache()

@@ -208,6 +208,7 @@ class Esp32Session:
     fw_seq: int | None = None
     ota_pending_verify: bool | None = None
     signed_ota_enforced: bool | None = None
+    ota_seq_cleared: bool = False
     mac_address: str = ""
     local_ip: str = ""
     wifi_ssid: str = ""
@@ -515,8 +516,20 @@ class Esp32Manager:
                     "board_revision": (sess.board_revision if sess and sess.board_revision != "auto" else r["board_revision"]) or "auto",
                     "pmu_chip": (sess.pmu_chip if sess and sess.pmu_chip else r["pmu_chip"]) or "",
                     "firmware_version": (sess.firmware_version if sess and sess.firmware_version else r["firmware_version"]) or "",
-                    "fw_seq": sess.fw_seq if (sess and sess.fw_seq is not None) else r.get("fw_seq"),
-                    "ota_pending_verify": sess.ota_pending_verify if (sess and sess.ota_pending_verify is not None) else r.get("ota_pending_verify"),
+                    "fw_seq": (
+                        None
+                        if (sess and sess.ota_seq_cleared)
+                        else (sess.fw_seq if (sess and sess.fw_seq is not None) else r.get("fw_seq"))
+                    ),
+                    "ota_pending_verify": (
+                        None
+                        if (sess and sess.ota_seq_cleared)
+                        else (
+                            sess.ota_pending_verify
+                            if (sess and sess.ota_pending_verify is not None)
+                            else r.get("ota_pending_verify")
+                        )
+                    ),
                     "signed_ota_enforced": sess.signed_ota_enforced if (sess and sess.signed_ota_enforced is not None) else r.get("signed_ota_enforced"),
                     "mac_address": (sess.mac_address if sess and sess.mac_address else r["mac_address"]) or "",
                     "local_ip": (sess.local_ip if sess and sess.local_ip else r["local_ip"]) or "",
@@ -2593,13 +2606,22 @@ class Esp32Manager:
             sess.pmu_chip = str(data["pmu_chip"])[:32]
         if data.get("firmware_version") is not None:
             sess.firmware_version = str(data["firmware_version"])[:32]
+        clear_ota_seq_state = False
         if data.get("fw_seq") is not None:
             try:
                 sess.fw_seq = int(data["fw_seq"])
+                sess.ota_seq_cleared = False
             except (TypeError, ValueError):
                 pass
+        elif str(data.get("firmware_version") or "").strip():
+            # W5: Heartbeat carries firmware_version without fw_seq (<=2.9.3 after rollback) -> clear stale 2.9.4+ state
+            clear_ota_seq_state = True
+            sess.fw_seq = None
+            sess.ota_pending_verify = None
+            sess.ota_seq_cleared = True
         if data.get("ota_pending_verify") is not None:
             sess.ota_pending_verify = bool(data["ota_pending_verify"])
+            sess.ota_seq_cleared = False
         if data.get("signed_ota_enforced") is not None:
             sess.signed_ota_enforced = bool(data["signed_ota_enforced"])
         if data.get("mac_address") is not None:
@@ -2877,8 +2899,8 @@ class Esp32Manager:
                     SET board_revision = COALESCE(NULLIF(%s, 'auto'), n.board_revision),
                         pmu_chip = CASE WHEN %s <> '' THEN %s ELSE n.pmu_chip END,
                         firmware_version = CASE WHEN %s <> '' THEN %s ELSE n.firmware_version END,
-                        fw_seq = COALESCE(%s, n.fw_seq),
-                        ota_pending_verify = COALESCE(%s, n.ota_pending_verify),
+                        fw_seq = CASE WHEN %s THEN NULL ELSE COALESCE(%s, n.fw_seq) END,
+                        ota_pending_verify = CASE WHEN %s THEN NULL ELSE COALESCE(%s, n.ota_pending_verify) END,
                         signed_ota_enforced = COALESCE(%s, n.signed_ota_enforced),
                         mac_address = CASE WHEN %s <> '' THEN %s ELSE n.mac_address END,
                         local_ip = CASE WHEN %s <> '' THEN %s ELSE n.local_ip END,
@@ -2902,7 +2924,9 @@ class Esp32Manager:
                         sess.pmu_chip,
                         sess.firmware_version,
                         sess.firmware_version,
+                        clear_ota_seq_state,
                         sess.fw_seq,
+                        clear_ota_seq_state,
                         sess.ota_pending_verify,
                         sess.signed_ota_enforced,
                         sess.mac_address,

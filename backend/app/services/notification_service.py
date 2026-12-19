@@ -93,6 +93,15 @@ def _hash_oauth_state(raw_state: str) -> str:
     return hashlib.sha256(raw_state.encode("utf-8")).hexdigest()
 
 
+def _summarize_delivery_error(channel_type: str, result: DeliveryResult, delivery_id: int) -> str | None:
+    """Return a short PII-free error summary safe for notification_channel.last_error and logs (W2)."""
+    if result.ok:
+        return None
+    if result.http_status is not None:
+        return f"{channel_type} delivery failed (HTTP {result.http_status})"
+    return f"{channel_type} delivery failed (see encrypted delivery #{delivery_id})"
+
+
 def validate_channel_payload(
     channel_type: str,
     config: dict[str, Any],
@@ -890,6 +899,10 @@ class NotificationService:
             next_retry_at = None
             sent_at = None
 
+        safe_err_summary = _summarize_delivery_error(
+            str(channel_row["channel_type"]), result, delivery_id
+        )
+
         try:
             async with get_conn() as conn:
                 async with conn.cursor() as cur:
@@ -934,7 +947,7 @@ class NotificationService:
                         """,
                         (
                             "sent" if result.ok else "failed",
-                            None if result.ok else result.error_message,
+                            safe_err_summary,
                             "sent" if result.ok else "failed",
                             int(channel_row["id"]),
                         ),
@@ -960,7 +973,7 @@ class NotificationService:
                 channel_row["id"],
                 attempt_num,
                 effective_max,
-                sanitize_log_value(result.error_message),
+                sanitize_log_value(safe_err_summary),
             )
         return result
 
