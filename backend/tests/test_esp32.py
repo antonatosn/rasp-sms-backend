@@ -1390,8 +1390,8 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
         # Verify UPDATE esp32_node passes clear_sim_identity=True so DB stale IMSI/ICCID are overwritten
         update_call = mock_cur.execute.call_args_list[0]
         params = update_call.args[1]
-        assert params[22] is True and params[23] == ""  # clear_sim_identity + empty imsi
-        assert params[25] is True and params[26] == ""  # clear_iccid_identity + empty iccid
+        assert params[24] is True and params[25] == ""  # clear_sim_identity + empty imsi
+        assert params[27] is True and params[28] == ""  # clear_iccid_identity + empty iccid
 
         # Verify list_nodes returns live empty IMSI/ICCID even if DB row still had stale values
         db_row = {
@@ -2002,6 +2002,34 @@ def test_esp32_291_telemetry_and_cmd_queued():
         assert listed[0]["fw_seq"] == 20905
         assert listed[0]["ota_pending_verify"] is True
         assert listed[0]["signed_ota_enforced"] is True
+
+        # W5: Rollback to <=2.9.3 (heartbeat has firmware_version without fw_seq / ota_pending_verify)
+        # clears stale fw_seq & ota_pending_verify in session, DB UPDATE, and list_nodes().
+        conn_cm_rb, _, cur_rb = _make_mock_get_conn(
+            fetchone_side_effect=[{"phone_id": None, "bound_sim_imsi": None}]
+        )
+        with patch("app.services.esp32_manager.get_conn", conn_cm_rb):
+            await mgr.handle_node_event(
+                "tcall-9",
+                {
+                    "type": "hello",
+                    "firmware_version": "2.9.3",
+                    "signed_ota_enforced": True,
+                },
+            )
+        assert sess.firmware_version == "2.9.3"
+        assert sess.fw_seq is None
+        assert sess.ota_pending_verify is None
+        assert sess.ota_seq_cleared is True
+        rb_params = cur_rb.execute.call_args_list[0].args[1]
+        assert rb_params[5] is True and rb_params[6] is None  # clear_ota_seq_state + fw_seq=None
+        assert rb_params[7] is True and rb_params[8] is None  # clear_ota_seq_state + ota_pending_verify=None
+        conn_cm_v4_rb, _, _ = _make_mock_get_conn(fetchall_side_effect=[[v4_row]])
+        with patch("app.services.esp32_manager.get_conn", conn_cm_v4_rb):
+            listed_rb = await mgr.list_nodes()
+        assert listed_rb[0]["firmware_version"] == "2.9.3"
+        assert listed_rb[0]["fw_seq"] is None
+        assert listed_rb[0]["ota_pending_verify"] is None
 
         # S2 & T3: result_unknown=True raises RuntimeError when raise_on_error=True,
         # AND normalizes to ok=False + error even when raise_on_error=False!
