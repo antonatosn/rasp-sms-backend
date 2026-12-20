@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -21,6 +22,9 @@ router = APIRouter(prefix="/api/esp32", tags=["esp32"])
 # In-memory short-lived store for OTA .bin uploads: token -> (created_mono, bytes, filename)
 _ota_blobs: dict[str, tuple[float, bytes, str]] = {}
 _OTA_TTL_SEC = 600.0
+# Periodic server-side JSON keepalive so the ESP32 WS client resets its 65 s stale-frame
+# timer even when no commands or ACKs are in flight.
+ESP32_WS_KEEPALIVE_SEC = 30.0
 
 
 def _prune_ota_blobs() -> None:
@@ -466,6 +470,7 @@ async def api_esp32_websocket(ws: WebSocket):
     api_key = (ws.headers.get("x-esp32-key") or bearer_key or ws.query_params.get("token") or "").strip()
 
     auth_row = await esp32_manager.authenticate_node(node_id, api_key) if (node_id and api_key) else None
+    keepalive_task: asyncio.Task[None] | None = None
 
     try:
         if not auth_row:
@@ -496,6 +501,18 @@ async def api_esp32_websocket(ws: WebSocket):
                 }
             )
 
+        async def _keepalive_loop() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(ESP32_WS_KEEPALIVE_SEC)
+                    await ws.send_json({"type": "ping"})
+            except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+                return
+            except Exception:
+                return
+
+        keepalive_task = asyncio.create_task(_keepalive_loop())
+
         while True:
             raw_text = await ws.receive_text()
             try:
@@ -514,6 +531,9 @@ async def api_esp32_websocket(ws: WebSocket):
             msg_type = str(msg.get("type") or "").strip().lower()
             event_id = msg.get("event_id")
             if msg_type == "ping":
+                sess = esp32_manager.sessions.get(node_id)
+                if sess is not None:
+                    sess.last_seen_mono = time.monotonic()
                 await ws.send_json({"type": "pong"})
                 continue
             try:
@@ -528,7 +548,7 @@ async def api_esp32_websocket(ws: WebSocket):
                     ack_err["event_id"] = event_id
                 await ws.send_json(ack_err)
                 continue
-            if msg_type not in ("cmd_result", "cmd_queued") and isinstance(res, dict):
+            if msg_type not in ("cmd_result", "cmd_queued", "pong") and isinstance(res, dict):
                 ack_out: dict[str, Any] = {"type": "ack", **res}
                 if event_id is not None:
                     ack_out["event_id"] = event_id
@@ -541,5 +561,11 @@ async def api_esp32_websocket(ws: WebSocket):
         safe_exc = str(exc).replace("\r", "").replace("\n", "")[:300]
         logger.warning("ESP32 WebSocket closed unexpectedly for %s: %s", safe_id, safe_exc)
     finally:
+        if keepalive_task is not None:
+            keepalive_task.cancel()
+            try:
+                await keepalive_task
+            except asyncio.CancelledError:
+                pass
         if node_id:
             await esp32_manager.detach_websocket(node_id, ws)

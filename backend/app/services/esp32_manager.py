@@ -2502,6 +2502,10 @@ class Esp32Manager:
             # leave pending_futures unresolved until the real cmd_result arrives.
             return {"ok": True, "queued": True}
 
+        if ev_type == "pong":
+            # Reply to server-initiated JSON keepalive ping; last_seen was already updated above.
+            return {"ok": True}
+
         if ev_type == "cmd_result":
             if data.get("fw_version") or data.get("firmware_version"):
                 await self._update_session_telemetry(sess, data, modem_manager)
