@@ -2272,3 +2272,52 @@ def test_esp32_291_telemetry_and_cmd_queued():
         assert flushed_mm["partial"] is True
 
     asyncio.run(_run())
+
+
+def test_esp32_ws_keepalive_ping_and_pong():
+    test_app = FastAPI()
+    test_app.include_router(esp32_router_mod.router)
+    client = TestClient(test_app)
+
+    # Direct manager test: pong updates last_seen without invoking _update_session_telemetry / DB
+    async def _run_mgr():
+        mgr = Esp32Manager()
+        sess = mgr.get_or_create_session("n-ka", "1000000001")
+        sess.last_seen_mono = 0.0
+        with patch.object(mgr, "_update_session_telemetry", new_callable=AsyncMock) as mock_upd:
+            res = await mgr.handle_node_event("n-ka", {"type": "pong", "ok": True})
+            assert res == {"ok": True}
+            assert sess.last_seen_mono > 0.0
+            mock_upd.assert_not_awaited()
+
+    asyncio.run(_run_mgr())
+
+    # WebSocket router test: server sends periodic {"type":"ping"}, client replies {"type":"pong"} without echo ack
+    with (
+        patch.object(esp32_router_mod, "ESP32_WS_KEEPALIVE_SEC", 0.05),
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "authenticate_node",
+            new_callable=AsyncMock,
+            return_value={"node_id": "n-ka", "phone_id": "1000000001"},
+        ),
+        patch.object(
+            esp32_router_mod.esp32_manager,
+            "handle_node_event",
+            new_callable=AsyncMock,
+            return_value={"ok": True},
+        ) as mock_ev,
+    ):
+        with client.websocket_connect("/api/esp32/ws?node_id=n-ka&token=secret") as ws:
+            ack = ws.receive_json()
+            assert ack["type"] == "hello_ack"
+            ka = ws.receive_json()
+            assert ka == {"type": "ping"}
+            ws.send_json({"type": "pong", "ok": True})
+            ws.send_json({"type": "ping"})
+            reply = ws.receive_json()
+            # Skip any extra scheduled server ping if it raced ahead of the pong reply
+            if reply == {"type": "ping"}:
+                reply = ws.receive_json()
+            assert reply == {"type": "pong"}
+        assert any(call.args[1].get("type") == "pong" for call in mock_ev.await_args_list)
