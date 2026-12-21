@@ -277,6 +277,8 @@ class Esp32Session:
     last_wdt_event: str = ""
     locating: bool = False
     locate_remaining_sec: int = 0
+    modem_cooldown: bool = False
+    modem_cooldown_remaining_sec: int = 0
     pending_commands: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=100))
     pending_futures: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
 
@@ -598,6 +600,8 @@ class Esp32Manager:
                     "last_wdt_event": sess.last_wdt_event if sess else "",
                     "locating": sess.locating if (online and sess) else False,
                     "locate_remaining_sec": sess.locate_remaining_sec if (online and sess) else 0,
+                    "modem_cooldown": sess.modem_cooldown if (online and sess) else False,
+                    "modem_cooldown_remaining_sec": sess.modem_cooldown_remaining_sec if (online and sess) else 0,
                     "online": online,
                     "transport": transport,
                     "pending_commands": len(sess.pending_commands) if sess else 0,
@@ -2685,6 +2689,14 @@ class Esp32Manager:
             sess.cpin = str(data["cpin"]).strip()[:32]
 
         cpin_upper = sess.cpin.upper()
+        if data.get("modem_cooldown") is not None:
+            sess.modem_cooldown = bool(data["modem_cooldown"])
+        if data.get("modem_cooldown_remaining_sec") is not None:
+            sess.modem_cooldown_remaining_sec = max(0, int(data["modem_cooldown_remaining_sec"]))
+        elif data.get("modem_cooldown") is False:
+            sess.modem_cooldown_remaining_sec = 0
+
+        in_cooldown = bool(sess.modem_cooldown or "COOLDOWN" in cpin_upper)
         sim_missing_or_locked = bool(
             cpin_upper
             and cpin_upper != "READY"
@@ -2699,12 +2711,27 @@ class Esp32Manager:
         )
         modem_down = data.get("modem_ready") is not None and not sess.modem_ready
 
-        if "imsi" in data:
+        if "imsi" in data and str(data.get("imsi") or "").strip():
             sess.imsi = str(data.get("imsi") or "").strip()[:35]
-        if "iccid" in data:
+        elif "imsi" in data and not in_cooldown:
+            sess.imsi = ""
+        if "iccid" in data and str(data.get("iccid") or "").strip():
             sess.iccid = str(data.get("iccid") or "").strip()[:32]
+        elif "iccid" in data and not in_cooldown:
+            sess.iccid = ""
 
-        if sim_missing_or_locked or modem_down:
+        if in_cooldown:
+            sess.net_name = ""
+            sess.net_code = ""
+            sess.csq_rssi = None
+            sess.signal_dbm = None
+            sess.signal = 0
+            if data.get("creg") is not None:
+                sess.creg = str(data["creg"]).strip()[:32]
+            rem = sess.modem_cooldown_remaining_sec
+            sess.modem_state = f"Cool-down ({rem // 60}m {rem % 60:02d}s)" if rem > 0 else "Cool-down"
+            sess.network_state = "Paused (Cool-down)"
+        elif sim_missing_or_locked or modem_down:
             sess.imsi = ""
             sess.iccid = ""
             sess.net_name = ""

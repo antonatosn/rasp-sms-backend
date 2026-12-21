@@ -2321,3 +2321,104 @@ def test_esp32_ws_keepalive_ping_and_pong():
                 reply = ws.receive_json()
             assert reply == {"type": "pong"}
         assert any(call.args[1].get("type") == "pong" for call in mock_ev.await_args_list)
+
+
+def test_esp32_modem_cooldown_and_resume():
+    from app.auth import CurrentUser, require_admin
+
+    test_app = FastAPI()
+    test_app.include_router(esp32_router_mod.router)
+    test_app.dependency_overrides[require_admin] = lambda: CurrentUser(
+        id=1, username="admin", role="admin", allowed_sims=[]
+    )
+    client = TestClient(test_app)
+
+    # 1. Command router validation & dispatch for modem_cooldown and modem_resume
+    with patch.object(
+        esp32_router_mod.esp32_manager,
+        "dispatch_command",
+        new_callable=AsyncMock,
+        return_value={"ok": True, "modem_cooldown": True, "modem_cooldown_remaining_sec": 300},
+    ) as mock_disp:
+        r_cd = client.post(
+            "/api/esp32/nodes/tcall-2/command",
+            json={"type": "modem_cooldown", "payload": {"duration_sec": 300}},
+        )
+        assert r_cd.status_code == 200
+        assert r_cd.json()["result"]["modem_cooldown"] is True
+        mock_disp.assert_awaited_once_with(
+            node_id="tcall-2",
+            cmd_type="modem_cooldown",
+            payload={"duration_sec": 300},
+            timeout=30.0,
+            raise_on_error=False,
+        )
+
+        r_res = client.post("/api/esp32/nodes/tcall-2/command", json={"type": "modem_resume"})
+        assert r_res.status_code == 200
+
+        r_bad = client.post(
+            "/api/esp32/nodes/tcall-2/command",
+            json={"type": "modem_cooldown", "payload": {"duration_sec": 9999}},
+        )
+        assert r_bad.status_code == 400
+
+        r_bad_bool = client.post(
+            "/api/esp32/nodes/tcall-2/command",
+            json={"type": "modem_cooldown", "payload": {"duration_sec": True}},
+        )
+        assert r_bad_bool.status_code == 400
+
+    # 2. Telemetry handling preserves IMSI/ICCID and formats Cool-down state cleanly
+    async def _run_mgr():
+        mgr = Esp32Manager()
+        sess = mgr.get_or_create_session("tcall-2", "6936600865")
+        sess.imsi = "202053024325685"
+        sess.iccid = "89300500204448096140"
+        conn_cm, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "6936600865"}])
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm),
+            patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock),
+        ):
+            await mgr._update_session_telemetry(
+                sess,
+                {
+                    "modem_ready": False,
+                    "cpin": "COOLDOWN",
+                    "creg": "0,0",
+                    "modem_cooldown": True,
+                    "modem_cooldown_remaining_sec": 285,
+                    "imsi": "",
+                    "iccid": "",
+                },
+                mm.modem_manager,
+            )
+        assert sess.modem_cooldown is True
+        assert sess.modem_cooldown_remaining_sec == 285
+        assert sess.imsi == "202053024325685"
+        assert sess.iccid == "89300500204448096140"
+        assert sess.modem_state == "Cool-down (4m 45s)"
+        assert sess.network_state == "Paused (Cool-down)"
+
+        # Resume telemetry clears cooldown cleanly
+        conn_cm2, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "6936600865"}])
+        with (
+            patch("app.services.esp32_manager.get_conn", conn_cm2),
+            patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock),
+        ):
+            await mgr._update_session_telemetry(
+                sess,
+                {
+                    "modem_ready": True,
+                    "cpin": "READY",
+                    "creg": "0,1",
+                    "modem_cooldown": False,
+                    "modem_cooldown_remaining_sec": 0,
+                    "imsi": "202053024325685",
+                },
+                mm.modem_manager,
+            )
+        assert sess.modem_cooldown is False
+        assert sess.modem_cooldown_remaining_sec == 0
+
+    asyncio.run(_run_mgr())

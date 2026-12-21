@@ -264,6 +264,8 @@ async def api_send_esp32_command(
         "pulse_pwkey",
         "locate_blink",
         "identify",
+        "modem_cooldown",
+        "modem_resume",
     }
     cmd_type = body.type.strip().lower()
     if cmd_type not in allowed_types:
@@ -286,7 +288,13 @@ async def api_send_esp32_command(
         "pulse_pwkey",
         "locate_blink",
         "identify",
+        "modem_cooldown",
+        "modem_resume",
     }
+    if cmd_type == "modem_cooldown" and body.payload and "duration_sec" in body.payload:
+        raw_dur = body.payload.get("duration_sec")
+        if isinstance(raw_dur, bool) or not isinstance(raw_dur, int) or raw_dur < 0 or raw_dur > 1800:
+            raise HTTPException(status_code=400, detail="duration_sec must be an integer between 0 and 1800")
     try:
         if cmd_type == "flush_sim":
             payload = body.payload or {}
