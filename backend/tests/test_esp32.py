@@ -2329,7 +2329,7 @@ def test_esp32_modem_cooldown_and_resume():
     test_app = FastAPI()
     test_app.include_router(esp32_router_mod.router)
     test_app.dependency_overrides[require_admin] = lambda: CurrentUser(
-        id=1, username="admin", role="admin"
+        id=1, username="admin", role="admin", allowed_sims=[]
     )
     client = TestClient(test_app)
 
@@ -2350,7 +2350,7 @@ def test_esp32_modem_cooldown_and_resume():
             node_id="tcall-2",
             cmd_type="modem_cooldown",
             payload={"duration_sec": 300},
-            timeout=35.0,
+            timeout=30.0,
             raise_on_error=False,
         )
 
@@ -2391,6 +2391,7 @@ def test_esp32_modem_cooldown_and_resume():
                     "imsi": "",
                     "iccid": "",
                 },
+                mm.modem_manager,
             )
         assert sess.modem_cooldown is True
         assert sess.modem_cooldown_remaining_sec == 285
@@ -2415,6 +2416,7 @@ def test_esp32_modem_cooldown_and_resume():
                     "modem_cooldown_remaining_sec": 0,
                     "imsi": "202053024325685",
                 },
+                mm.modem_manager,
             )
         assert sess.modem_cooldown is False
         assert sess.modem_cooldown_remaining_sec == 0
