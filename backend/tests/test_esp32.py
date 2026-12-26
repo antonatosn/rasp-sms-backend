@@ -1346,9 +1346,9 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
         mgr = Esp32Manager()
         sess = mgr.get_or_create_session("tcall-3")
         sess.ws = AsyncMock()
-        sess.imei = "868428045211517"
-        sess.imsi = "202053024325684"
-        sess.iccid = "89300500204448096132"
+        sess.imei = "860000000000103"
+        sess.imsi = "202050000000103"
+        sess.iccid = "89300500000000000103"
         sess.net_name = "Vodafone GR"
         sess.net_code = "20205"
         sess.signal = 48
@@ -1367,7 +1367,7 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
                     "type": "heartbeat",
                     "modem_ready": True,
                     "cpin": "NO_SIM_OR_ERROR",
-                    "imei": "866782044339402",
+                    "imei": "860000000000109",
                     "imsi": "",
                     "iccid": "",
                     "net_name": "",
@@ -1377,7 +1377,7 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
                 },
             )
 
-        assert sess.imei == "866782044339402"
+        assert sess.imei == "860000000000109"
         assert sess.imsi == ""
         assert sess.iccid == ""
         assert sess.net_name == ""
@@ -1402,18 +1402,18 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
             "board_revision": "v1.3",
             "pmu_chip": "IP5306",
             "firmware_version": "2.7.0-ipv6",
-            "mac_address": "E8:31:CD:61:21:08",
-            "local_ip": "172.16.53.218",
-            "wifi_ssid": "Antonatos",
+            "mac_address": "02:00:00:00:00:03",
+            "local_ip": "192.0.2.218",
+            "wifi_ssid": "LabWiFi",
             "wifi_rssi": -60,
             "free_heap": 180000,
             "uptime_sec": 300,
             "battery_mv": 4200,
             "battery_pct": 100,
             "charging": False,
-            "imei": "868428045211517",
-            "imsi": "202053024325684",
-            "iccid": "89300500204448096132",
+            "imei": "860000000000103",
+            "imsi": "202050000000103",
+            "iccid": "89300500000000000103",
             "created_at": None,
             "last_seen_at": None,
             "sim_label": None,
@@ -1443,9 +1443,9 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
                     "type": "heartbeat",
                     "modem_ready": True,
                     "cpin": "READY",
-                    "imei": "868428048819548",
-                    "imsi": "202053024325683",
-                    "iccid": "89300500204448096124",
+                    "imei": "860000000000102",
+                    "imsi": "202050000000101",
+                    "iccid": "89300500000000000101",
                     "net_name": "",
                     "csq_rssi": 25,
                     "creg": "0,3",
@@ -1453,7 +1453,7 @@ def test_esp32_sim_removed_clears_stale_imsi_carrier_and_signal():
                 },
             )
         sess2 = mgr.get_or_create_session("tcall-2")
-        assert sess2.imsi == "202053024325683"
+        assert sess2.imsi == "202050000000101"
         assert sess2.net_name == ""
         assert sess2.network_state == "Registration Denied"
         assert sess2.modem_state == "Registration Denied"
@@ -1466,13 +1466,13 @@ def test_esp32_sim_swap_rebinds_exclusively_without_duplicate_phone_id():
     async def _run():
         mgr = Esp32Manager()
         sess1 = mgr.get_or_create_session("tcall-1")
-        sess2 = mgr.get_or_create_session("tcall-2", "6934941181")
+        sess2 = mgr.get_or_create_session("tcall-2", "6900000101")
 
-        # 1. tcall-2 now reports SIM ...685 while DB still had it bound to 6934941181 (...683) -> detaches 6934941181 & binds 6936600865
+        # 1. tcall-2 now reports SIM ...102 while DB still had it bound to 6900000101 (...101) -> detaches 6900000101 & binds 6900000102
         conn_cm_2, _, mock_cur_2 = _make_mock_get_conn(
             fetchone_side_effect=[
-                {"phone_id": "6934941181", "bound_sim_imsi": "202053024325683"},
-                {"phone_id": "6936600865"},
+                {"phone_id": "6900000101", "bound_sim_imsi": "202050000000101"},
+                {"phone_id": "6900000102"},
             ]
         )
         with (
@@ -1486,23 +1486,23 @@ def test_esp32_sim_swap_rebinds_exclusively_without_duplicate_phone_id():
                     "type": "heartbeat",
                     "modem_ready": True,
                     "cpin": "READY",
-                    "imsi": "202053024325685",
+                    "imsi": "202050000000102",
                     "creg": "0,1",
                     "cell_registered": True,
                 },
             )
-            assert sess2.phone_id == "6936600865"
+            assert sess2.phone_id == "6900000102"
             sqls_2 = [str(c.args[0]) for c in mock_cur_2.execute.call_args_list]
             assert any("SET phone_id = NULL WHERE node_id = %s" in s for s in sqls_2)
             assert any("SET phone_id = NULL WHERE phone_id = %s AND node_id <> %s" in s for s in sqls_2)
             assert mock_reload.await_count == 2
 
-        # 2. Simulate duplicate in-memory stale holder, then tcall-1 reports SIM ...683 -> claims 6934941181 exclusively
-        sess2.phone_id = "6934941181"
+        # 2. Simulate duplicate in-memory stale holder, then tcall-1 reports SIM ...101 -> claims 6900000101 exclusively
+        sess2.phone_id = "6900000101"
         conn_cm_1, _, _ = _make_mock_get_conn(
             fetchone_side_effect=[
                 {"phone_id": None, "bound_sim_imsi": None},
-                {"phone_id": "6934941181"},
+                {"phone_id": "6900000101"},
             ]
         )
         with (
@@ -1516,12 +1516,12 @@ def test_esp32_sim_swap_rebinds_exclusively_without_duplicate_phone_id():
                     "type": "heartbeat",
                     "modem_ready": True,
                     "cpin": "READY",
-                    "imsi": "202053024325683",
+                    "imsi": "202050000000101",
                     "creg": "0,1",
                     "cell_registered": True,
                 },
             )
-        assert sess1.phone_id == "6934941181"
+        assert sess1.phone_id == "6900000101"
         assert sess2.phone_id is None
 
     asyncio.run(_run())
@@ -1537,7 +1537,7 @@ def test_decode_deliver_pdu_alphanumeric_greek_gsm7_and_udh():
     # 1. Legacy 2.7.0 rescue: Viva nibble-swapped hex + raw GSM-7 Greek/EUR control bytes
     assert rescue_legacy_esp32_sender("6D4BD3C0") == "Viva"
     assert rescue_legacy_esp32_sender("1252") == "1252"
-    assert rescue_legacy_esp32_sender("+306934941181") == "+306934941181"
+    assert rescue_legacy_esp32_sender("+306900000101") == "+306900000101"
     # 0x10=Δ, 0x15=Ω, 0x16=Π, 0x18=Σ, 0x1B 0x65=€
     raw_legacy = "\x10\x15PO 10\x1be"
     assert rescue_legacy_esp32_gsm7_text(raw_legacy) == "ΔΩPO 10€"
@@ -1616,7 +1616,7 @@ def test_esp32_ws_accepts_unescaped_gsm7_control_chars_without_disconnect():
             esp32_router_mod.esp32_manager,
             "authenticate_node",
             new_callable=AsyncMock,
-            return_value={"node_id": "tcall-3", "phone_id": "6970815146"},
+            return_value={"node_id": "tcall-3", "phone_id": "6900000103"},
         ),
         patch.object(esp32_router_mod.esp32_manager, "attach_websocket", new_callable=AsyncMock),
         patch.object(esp32_router_mod.esp32_manager, "detach_websocket", new_callable=AsyncMock),
@@ -1652,12 +1652,12 @@ def test_esp32_ws_accepts_unescaped_gsm7_control_chars_without_disconnect():
 
 def test_esp32_worker_waits_for_cellular_registration_before_sending_outbound():
     async def _run():
-        w = SimModemWorker(ModemManager(), "6970815146", "202053024325684", "esp32://tcall-3", True)
+        w = SimModemWorker(ModemManager(), "6900000103", "202050000000103", "esp32://tcall-3", True)
         # 1st loop: Searching... (must NOT dispatch outbound); 2nd loop: Registered (Home) (dispatches & stops)
         tels = iter(
             [
-                {"imei": "868428045211517", "network_state": "Searching..."},
-                {"imei": "868428045211517", "network_state": "Registered (Home)"},
+                {"imei": "860000000000103", "network_state": "Searching..."},
+                {"imei": "860000000000103", "network_state": "Registered (Home)"},
             ]
         )
         observed_states: list[str] = []
@@ -1769,7 +1769,7 @@ def test_esp32_sms_received_deduplicates_by_event_id_fallback():
 
 def test_esp32_worker_process_incoming_deduplicates_by_source_event_id():
     async def _run():
-        w = SimModemWorker(ModemManager(), "6934941181", "202053024325683", "esp32://tcall-1", True)
+        w = SimModemWorker(ModemManager(), "6900000101", "202050000000101", "esp32://tcall-1", True)
         msg = {
             "sender": "+306912345678",
             "text": "OTP 999888",
@@ -1850,9 +1850,9 @@ def test_esp32_undecodable_sms_modem_event_and_sent_at():
         worker.wake_event = MagicMock()
         worker.append_at_log = MagicMock()
         worker._process_incoming_messages = AsyncMock()
-        sess = mgr.get_or_create_session("tcall-2", "6936600865")
+        sess = mgr.get_or_create_session("tcall-2", "6900000102")
 
-        with patch.dict(mm.modem_manager.workers, {"6936600865": worker}, clear=False):
+        with patch.dict(mm.modem_manager.workers, {"6900000102": worker}, clear=False):
             # L6: sms_undecodable returns ok=True so ESP32 deletes corrupted slot
             res_u = await mgr.handle_node_event(
                 "tcall-2",
@@ -2372,10 +2372,10 @@ def test_esp32_modem_cooldown_and_resume():
     # 2. Telemetry handling preserves IMSI/ICCID and formats Cool-down state cleanly
     async def _run_mgr():
         mgr = Esp32Manager()
-        sess = mgr.get_or_create_session("tcall-2", "6936600865")
-        sess.imsi = "202053024325685"
-        sess.iccid = "89300500204448096140"
-        conn_cm, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "6936600865"}])
+        sess = mgr.get_or_create_session("tcall-2", "6900000102")
+        sess.imsi = "202050000000102"
+        sess.iccid = "89300500000000000102"
+        conn_cm, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "6900000102"}])
         with (
             patch("app.services.esp32_manager.get_conn", conn_cm),
             patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock),
@@ -2395,13 +2395,13 @@ def test_esp32_modem_cooldown_and_resume():
             )
         assert sess.modem_cooldown is True
         assert sess.modem_cooldown_remaining_sec == 285
-        assert sess.imsi == "202053024325685"
-        assert sess.iccid == "89300500204448096140"
+        assert sess.imsi == "202050000000102"
+        assert sess.iccid == "89300500000000000102"
         assert sess.modem_state == "Cool-down (4m 45s)"
         assert sess.network_state == "Paused (Cool-down)"
 
         # Resume telemetry clears cooldown cleanly
-        conn_cm2, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "6936600865"}])
+        conn_cm2, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "6900000102"}])
         with (
             patch("app.services.esp32_manager.get_conn", conn_cm2),
             patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock),
@@ -2414,7 +2414,7 @@ def test_esp32_modem_cooldown_and_resume():
                     "creg": "0,1",
                     "modem_cooldown": False,
                     "modem_cooldown_remaining_sec": 0,
-                    "imsi": "202053024325685",
+                    "imsi": "202050000000102",
                 },
                 mm.modem_manager,
             )
@@ -2635,7 +2635,7 @@ def test_esp32_ae4_sms_timeout_and_retry_cmd_id():
         assert seen_err_ids[0] != seen_err_ids[1]
         assert 102 not in w._sms_errors
 
-        # 5. Double TimeoutError clears both _send_retries and _sms_cmd_ids when marking SendingError
+        # 5. Double TimeoutError clears both _send_retries and _sms_errors when marking SendingError
         row_fail = {
             "id": 103,
             "gammu_id": 1003,
@@ -2660,5 +2660,72 @@ def test_esp32_ae4_sms_timeout_and_retry_cmd_id():
         assert seen_fail_ids[0] == seen_fail_ids[1]
         assert 103 not in w._sms_errors
         assert 103 not in w._send_retries
+
+    asyncio.run(_run())
+
+
+def test_esp32_ag1_clears_stale_last_power_urc(caplog):
+    async def _run():
+        mgr = Esp32Manager()
+        sess = mgr.get_or_create_session("tcall-test", "1000000001")
+
+        async def _send(payload: dict[str, Any]):
+            conn_cm, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "1000000001"}])
+            with (
+                patch("app.services.esp32_manager.get_conn", conn_cm),
+                patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock),
+            ):
+                await mgr._update_session_telemetry(sess, payload, mm.modem_manager)
+
+        with caplog.at_level("WARNING", logger="sms.esp32_manager"):
+            # 1. Boot with a real power URC present
+            await _send(
+                {
+                    "uptime_sec": 300,
+                    "boot_reason": "Power-On Reset",
+                    "firmware_version": "2.9.15",
+                    "sms_quarantined_count": 0,
+                    "last_power_urc": "NORMAL POWER DOWN",
+                }
+            )
+            assert sess.last_power_urc == "NORMAL POWER DOWN"
+
+            # 2. Partial telemetry (omits sms_quarantined_count) preserves last_power_urc
+            await _send({"csq_rssi": 22})
+            assert sess.last_power_urc == "NORMAL POWER DOWN"
+
+            # 3. Restart after that run logs the real prior power URC, then clears it because
+            #    the fresh telemetry includes sms_quarantined_count without last_power_urc.
+            await _send(
+                {
+                    "uptime_sec": 5,
+                    "boot_reason": "Software Restart / OTA",
+                    "firmware_version": "2.9.15",
+                    "sms_quarantined_count": 0,
+                }
+            )
+            assert len(caplog.records) == 2
+            assert "prev_last_power_urc='NORMAL POWER DOWN'" in caplog.records[1].getMessage()
+            assert sess.last_power_urc == ""
+
+            # 4. Next restart logs prev_last_power_urc='none' rather than repeating the old URC
+            await _send(
+                {
+                    "uptime_sec": 195,
+                    "boot_reason": "Software Restart / OTA",
+                    "firmware_version": "2.9.15",
+                    "sms_quarantined_count": 0,
+                }
+            )
+            await _send(
+                {
+                    "uptime_sec": 5,
+                    "boot_reason": "Software Restart / OTA",
+                    "firmware_version": "2.9.15",
+                    "sms_quarantined_count": 0,
+                }
+            )
+            assert len(caplog.records) == 3
+            assert "prev_last_power_urc='none'" in caplog.records[2].getMessage()
 
     asyncio.run(_run())

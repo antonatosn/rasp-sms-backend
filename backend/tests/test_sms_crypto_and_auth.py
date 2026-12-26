@@ -407,7 +407,7 @@ def test_login_lockout_ssrf_csrf_and_log_redaction():
     test_app.include_router(push_router.router)
     test_app.include_router(messages_router.router)
     test_app.include_router(sims_router.router)
-    non_admin = CurrentUser(id=2, username="vasia", role="user", allowed_sims=["6934941181"])
+    non_admin = CurrentUser(id=2, username="testuser", role="user", allowed_sims=["6900000101"])
     test_app.dependency_overrides[get_current_user] = lambda: non_admin
     tc = TestClient(test_app)
 
@@ -420,7 +420,7 @@ def test_login_lockout_ssrf_csrf_and_log_redaction():
     # 4. Non-admin cannot modify global SMS templates or hard-reset SIM hardware
     r_tpl = tc.post("/api/sms-templates", json={"label": "Hack", "body": "x"})
     assert r_tpl.status_code == 403
-    r_hr = tc.post("/api/sims/6934941181/hard-reset")
+    r_hr = tc.post("/api/sims/6900000101/hard-reset")
     assert r_hr.status_code == 403
 
     # 5. CSRF Origin / Sec-Fetch-Site middleware on main_app
@@ -428,7 +428,7 @@ def test_login_lockout_ssrf_csrf_and_log_redaction():
     r_csrf = mc.post(
         "/api/auth/logout",
         cookies={settings.session_cookie_name: "fake-session"},
-        headers={"Origin": "https://evil.example.com", "Host": "sms.nanto.gr"},
+        headers={"Origin": "https://evil.example.com", "Host": "sms.example.com"},
     )
     assert r_csrf.status_code == 403
     r_sfs = mc.post(
