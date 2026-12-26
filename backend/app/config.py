@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     db_pool_min_size: int = 1
     db_pool_max_size: int = 6
     db_pool_max_idle: float = 300.0
-    app_version: str = "1.2.6"
+    app_version: str = "1.2.7"
     app_git_sha: str = ""
 
 

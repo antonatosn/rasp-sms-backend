@@ -10,7 +10,7 @@ Group=smsapp
 WorkingDirectory=/opt/sms-app
 EnvironmentFile=/etc/sms-app/env
 Environment=PYTHONPATH=/opt/sms-app
-ExecStart=/opt/sms-app/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --timeout-graceful-shutdown 2
+ExecStart=/opt/sms-app/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --timeout-graceful-shutdown 2 --ws-ping-interval 30 --ws-ping-timeout 45
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
