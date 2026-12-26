@@ -2422,3 +2422,109 @@ def test_esp32_modem_cooldown_and_resume():
         assert sess.modem_cooldown_remaining_sec == 0
 
     asyncio.run(_run_mgr())
+
+
+def test_esp32_ad1_restart_logging(caplog):
+    async def _run():
+        mgr = Esp32Manager()
+        sess = mgr.get_or_create_session("tcall-test", "1000000001")
+
+        async def _send(payload: dict[str, Any]):
+            conn_cm, _, _ = _make_mock_get_conn(fetchone_side_effect=[{"phone_id": "1000000001"}])
+            with (
+                patch("app.services.esp32_manager.get_conn", conn_cm),
+                patch.object(mm.modem_manager, "reload_sim", new_callable=AsyncMock),
+            ):
+                await mgr._update_session_telemetry(sess, payload, mm.modem_manager)
+
+        with caplog.at_level("WARNING", logger="sms.esp32_manager"):
+            # 1. First telemetry after backend start (sess.uptime_sec is None) logs once
+            await _send(
+                {
+                    "uptime_sec": 30,
+                    "boot_reason": "Power-On Reset",
+                    "firmware_version": "2.9.12",
+                    "last_wdt_event": "CREG Denied (0,3) >3m",
+                    "last_power_urc": "NORMAL POWER DOWN",
+                }
+            )
+            assert len(caplog.records) == 1
+            msg0 = caplog.records[0].getMessage()
+            assert "ESP32 tcall-test boot/restart:" in msg0
+            assert "boot_reason='Power-On Reset'" in msg0
+            assert "fw=2.9.12" in msg0
+            assert "uptime_sec=30" in msg0
+            assert "prev_uptime_sec=none" in msg0
+            assert "prev_last_wdt_event='none'" in msg0
+            assert "prev_last_power_urc='none'" in msg0
+
+            # 2. Normal monotonic heartbeats (increasing, equal) and partial telemetry (no uptime_sec) do NOT log
+            await _send({"uptime_sec": 30, "boot_reason": "Power-On Reset", "firmware_version": "2.9.12"})
+            await _send({"uptime_sec": 45, "boot_reason": "Power-On Reset", "firmware_version": "2.9.12"})
+            await _send({"uptime_sec": 3600, "boot_reason": "Power-On Reset", "firmware_version": "2.9.12"})
+            await _send({"csq_rssi": 20})
+            await _send({"uptime_sec": "bad"})
+            await _send({"uptime_sec": True})
+            assert len(caplog.records) == 1
+            assert sess.uptime_sec == 3600
+
+            # 3. Restart (uptime drops) logs new boot_reason/fw/uptime alongside PRIOR uptime/wdt/power_urc
+            # even when the new telemetry immediately clears last_wdt_event and last_power_urc.
+            await _send(
+                {
+                    "uptime_sec": 12,
+                    "boot_reason": "Brownout Reset (Check 5V/2A Power)",
+                    "firmware_version": "2.9.14",
+                    "last_wdt_event": "",
+                    "last_power_urc": "",
+                }
+            )
+            assert len(caplog.records) == 2
+            msg1 = caplog.records[1].getMessage()
+            assert "ESP32 tcall-test boot/restart:" in msg1
+            assert "boot_reason='Brownout Reset (Check 5V/2A Power)'" in msg1
+            assert "fw=2.9.14" in msg1
+            assert "uptime_sec=12" in msg1
+            assert "prev_uptime_sec=3600" in msg1
+            assert "prev_last_wdt_event='CREG Denied (0,3) >3m'" in msg1
+            assert "prev_last_power_urc='NORMAL POWER DOWN'" in msg1
+            assert sess.uptime_sec == 12
+            assert sess.last_wdt_event == ""
+            assert sess.last_power_urc == ""
+
+            # 4. CR/LF characters in node_id, message fields, and prior session fields are stripped
+            sess.node_id = "tcall-test\r\ninjected"
+            sess.last_wdt_event = "wdt\r\nforged"
+            sess.last_power_urc = "pwr\nforged"
+            await _send(
+                {
+                    "uptime_sec": 5,
+                    "boot_reason": "Panic\r\nFAKE",
+                    "firmware_version": "2.9.14\nX",
+                }
+            )
+            assert len(caplog.records) == 3
+            msg2 = caplog.records[2].getMessage()
+            assert "\r" not in msg2 and "\n" not in msg2
+            assert "ESP32 tcall-testinjected boot/restart:" in msg2
+            assert "boot_reason='PanicFAKE'" in msg2
+            assert "fw=2.9.14X" in msg2
+            assert "prev_uptime_sec=12" in msg2
+            assert "prev_last_wdt_event='wdtforged'" in msg2
+            assert "prev_last_power_urc='pwrforged'" in msg2
+
+            # 5. Multi-boot sequence emits exactly one warning per restart, zero duplicates
+            sess.node_id = "tcall-test"
+            for boot_idx in range(3):
+                for u in (10, 25, 40, 55, 70):
+                    await _send(
+                        {
+                            "uptime_sec": u,
+                            "boot_reason": f"Boot-{boot_idx}",
+                            "firmware_version": "2.9.14",
+                        }
+                    )
+            # First boot had u=10 (>5 from step 4) -> no log; boots 1 and 2 drop 70 -> 10 -> 2 logs
+            assert len(caplog.records) == 5
+
+    asyncio.run(_run())
