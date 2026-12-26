@@ -2528,3 +2528,137 @@ def test_esp32_ad1_restart_logging(caplog):
             assert len(caplog.records) == 5
 
     asyncio.run(_run())
+
+
+def test_esp32_ae4_sms_timeout_and_retry_cmd_id():
+    async def _run():
+        # 1. dispatch_command uses caller-supplied cmd_id when provided
+        mgr = Esp32Manager()
+        sess = mgr.get_or_create_session("tcall-test", "1000000001")
+        ws = AsyncMock()
+        sess.ws = ws
+
+        sent_envelopes: list[dict[str, Any]] = []
+
+        async def _reply_ok(env: dict[str, Any]):
+            sent_envelopes.append(env)
+            await mgr.handle_node_event(
+                "tcall-test",
+                {"type": "cmd_result", "cmd_id": env["cmd_id"], "ok": True, "tpmrs": [7]},
+            )
+
+        ws.send_json = AsyncMock(side_effect=_reply_ok)
+        res = await mgr.dispatch_command("tcall-test", "ping", cmd_id="fixed-cmd-123")
+        assert res["ok"] is True
+        assert sent_envelopes[-1]["cmd_id"] == "fixed-cmd-123"
+
+        # 2. send_sms_via_node scales timeout to max(timeout, 15 + 10 * parts) and forwards cmd_id
+        with patch.object(
+            mgr,
+            "dispatch_command",
+            new_callable=AsyncMock,
+            return_value={"ok": True, "tpmrs": [1, 2, 3, 4, 5], "udh_ref": 9},
+        ) as mock_disp:
+            long_text = "A" * (153 * 5)  # 5 GSM-7 parts -> 15 + 50 = 65.0s > 45.0s
+            parts = await mgr.send_sms_via_node(
+                "tcall-test", "+447711111111", long_text, unicode_flag=False, timeout=45.0, cmd_id="sms-fixed-1"
+            )
+            assert len(parts) == 5
+            assert mock_disp.await_args.kwargs["timeout"] == 65.0
+            assert mock_disp.await_args.kwargs["cmd_id"] == "sms-fixed-1"
+
+            short_parts = await mgr.send_sms_via_node(
+                "tcall-test", "+447711111111", "hi", unicode_flag=False, timeout=45.0, cmd_id="sms-fixed-2"
+            )
+            assert len(short_parts) == 1
+            assert mock_disp.await_args.kwargs["timeout"] == 45.0
+            assert mock_disp.await_args.kwargs["cmd_id"] == "sms-fixed-2"
+
+        # 3. _process_outbound_queue keeps the same cmd_id across TimeoutError retries (dedup on board)
+        #    and clears it upon success or terminal 2nd failure.
+        mm_inst = ModemManager()
+        w = SimModemWorker(mm_inst, "1000000001", "001010000000001", "esp32://tcall-test", enabled=True)
+        row_to = {
+            "id": 101,
+            "gammu_id": 1001,
+            "destination": "+447711111111",
+            "text_decoded": "Timeout retry dedup test",
+            "created_by_username": "admin",
+        }
+        seen_timeout_ids: list[str] = []
+
+        async def _timeout_then_ok(_nid, _dest, _text, _uni, *, timeout=45.0, cmd_id=None):
+            seen_timeout_ids.append(cmd_id)
+            if len(seen_timeout_ids) == 1:
+                raise asyncio.TimeoutError()
+            return [{"seq_pos": 1, "tpmr": 42, "coding": "Default_No_Compression", "udh": "", "text": _text}]
+
+        conn_cm1, _, _ = _make_mock_get_conn(fetchall_side_effect=[[row_to], [row_to]])
+        with (
+            patch("app.services.modem_manager.get_conn", conn_cm1),
+            patch("app.services.esp32_manager.esp32_manager.send_sms_via_node", side_effect=_timeout_then_ok),
+        ):
+            await w._process_outbound_queue()
+            assert 101 in w._sms_cmd_ids
+            assert w._sms_cmd_ids[101] == seen_timeout_ids[0]
+            await w._process_outbound_queue()
+        assert len(seen_timeout_ids) == 2
+        assert seen_timeout_ids[0] == seen_timeout_ids[1]
+        assert 101 not in w._sms_cmd_ids
+        assert 101 not in w._send_retries
+
+        # 4. _process_outbound_queue drops cmd_id on RuntimeError (modem error / offline) so retry uses a new ID
+        row_err = {
+            "id": 102,
+            "gammu_id": 1002,
+            "destination": "+447711111111",
+            "text_decoded": "Runtime error retry test",
+            "created_by_username": "admin",
+        }
+        seen_err_ids: list[str] = []
+
+        async def _runtime_err_then_ok(_nid, _dest, _text, _uni, *, timeout=45.0, cmd_id=None):
+            seen_err_ids.append(cmd_id)
+            if len(seen_err_ids) == 1:
+                raise RuntimeError("CMS ERROR 500")
+            return [{"seq_pos": 1, "tpmr": 43, "coding": "Default_No_Compression", "udh": "", "text": _text}]
+
+        conn_cm2, _, _ = _make_mock_get_conn(fetchall_side_effect=[[row_err], [row_err]])
+        with (
+            patch("app.services.modem_manager.get_conn", conn_cm2),
+            patch("app.services.esp32_manager.esp32_manager.send_sms_via_node", side_effect=_runtime_err_then_ok),
+        ):
+            await w._process_outbound_queue()
+            assert 102 not in w._sms_cmd_ids
+            await w._process_outbound_queue()
+        assert len(seen_err_ids) == 2
+        assert seen_err_ids[0] != seen_err_ids[1]
+        assert 102 not in w._sms_cmd_ids
+
+        # 5. Double TimeoutError clears both _send_retries and _sms_cmd_ids when marking SendingError
+        row_fail = {
+            "id": 103,
+            "gammu_id": 1003,
+            "destination": "+447711111111",
+            "text_decoded": "Double timeout test",
+            "created_by_username": "admin",
+        }
+        seen_fail_ids: list[str] = []
+
+        async def _always_timeout(_nid, _dest, _text, _uni, *, timeout=45.0, cmd_id=None):
+            seen_fail_ids.append(cmd_id)
+            raise asyncio.TimeoutError()
+
+        conn_cm3, _, _ = _make_mock_get_conn(fetchall_side_effect=[[row_fail], [row_fail]])
+        with (
+            patch("app.services.modem_manager.get_conn", conn_cm3),
+            patch("app.services.esp32_manager.esp32_manager.send_sms_via_node", side_effect=_always_timeout),
+        ):
+            await w._process_outbound_queue()
+            await w._process_outbound_queue()
+        assert len(seen_fail_ids) == 2
+        assert seen_fail_ids[0] == seen_fail_ids[1]
+        assert 103 not in w._sms_cmd_ids
+        assert 103 not in w._send_retries
+
+    asyncio.run(_run())
