@@ -2608,6 +2608,48 @@ class Esp32Manager:
         data: dict[str, Any],
         modem_manager: Any,
     ) -> None:
+        # AD1: Log board start/restart before any session field is overwritten so
+        # boot_reason and pre-restart watchdog/power context survive reboots.
+        new_uptime: int | None = None
+        raw_uptime = data.get("uptime_sec")
+        if raw_uptime is not None and not isinstance(raw_uptime, bool):
+            try:
+                new_uptime = int(raw_uptime)
+            except (TypeError, ValueError):
+                new_uptime = None
+        if new_uptime is not None and (sess.uptime_sec is None or new_uptime < sess.uptime_sec):
+            safe_id = str(sess.node_id or "").replace("\r", "").replace("\n", "").strip()[:64]
+            safe_boot_reason = (
+                str(data.get("boot_reason") or "").replace("\r", "").replace("\n", "").strip()[:80]
+                or "unknown"
+            )
+            safe_fw = (
+                str(data.get("firmware_version") or data.get("fw_version") or "")
+                .replace("\r", "")
+                .replace("\n", "")
+                .strip()[:32]
+                or "unknown"
+            )
+            prev_uptime_str = str(sess.uptime_sec) if sess.uptime_sec is not None else "none"
+            safe_prev_wdt = (
+                str(sess.last_wdt_event or "").replace("\r", "").replace("\n", "").strip()[:120]
+                or "none"
+            )
+            safe_prev_power_urc = (
+                str(sess.last_power_urc or "").replace("\r", "").replace("\n", "").strip()[:80]
+                or "none"
+            )
+            logger.warning(
+                "ESP32 %s boot/restart: boot_reason='%s' fw=%s uptime_sec=%d prev_uptime_sec=%s prev_last_wdt_event='%s' prev_last_power_urc='%s'",
+                safe_id,
+                safe_boot_reason,
+                safe_fw,
+                new_uptime,
+                prev_uptime_str,
+                safe_prev_wdt,
+                safe_prev_power_urc,
+            )
+
         if data.get("board_revision"):
             sess.board_revision = str(data["board_revision"])[:32]
         if data.get("pmu_chip") is not None:
@@ -2642,8 +2684,8 @@ class Esp32Manager:
             sess.wifi_rssi = int(data["wifi_rssi"])
         if data.get("free_heap") is not None:
             sess.free_heap = int(data["free_heap"])
-        if data.get("uptime_sec") is not None:
-            sess.uptime_sec = int(data["uptime_sec"])
+        if new_uptime is not None:
+            sess.uptime_sec = new_uptime
         if data.get("battery_mv") is not None:
             mv_val = int(data["battery_mv"])
             sess.battery_mv = mv_val if mv_val > 0 else None
