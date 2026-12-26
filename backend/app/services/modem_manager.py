@@ -77,7 +77,7 @@ class SimModemWorker:
         self.sim_used: int = 0
         self.sim_size: int = 30
         self._send_retries: dict[int, int] = {}
-        self._sms_cmd_ids: dict[int, str] = {}
+        self._sms_errors: dict[int, int] = {}
 
     @property
     def is_esp32(self) -> bool:
@@ -297,20 +297,20 @@ class SimModemWorker:
                         text_decoded,
                         unicode_flag,
                         timeout=45.0,
-                        cmd_id=self._sms_cmd_ids.setdefault(out_id, esp32_manager._next_cmd_id(self.esp32_node_id)),
+                        cmd_id=f"{self.esp32_node_id}-sms-{out_id}-{self._sms_errors.get(out_id, 0)}",
                     )
                 else:
                     raise RuntimeError(f"Unsupported or detached device URI '{self.device_path}'")
             except Exception as exc:
                 if isinstance(exc, RuntimeError):
-                    self._sms_cmd_ids.pop(out_id, None)
+                    self._sms_errors[out_id] = self._sms_errors.get(out_id, 0) + 1
                 self.modem_state = "ESP32 Disconnected" if self.is_esp32 else "Agent Disconnected"
                 retries = self._send_retries.get(out_id, 0) + 1
                 self._send_retries[out_id] = retries
                 self.log(f"<< SMS TX ERROR to {dest} (attempt {retries}/2): {exc}", logging.ERROR)
                 if retries >= 2:
                     self._send_retries.pop(out_id, None)
-                    self._sms_cmd_ids.pop(out_id, None)
+                    self._sms_errors.pop(out_id, None)
                     async with get_conn() as conn:
                         async with conn.cursor() as cur:
                             await cur.execute('DELETE FROM outbox WHERE "ID" = %s', (gammu_id,))
@@ -348,7 +348,7 @@ class SimModemWorker:
 
             self.modem_state = "Idle"
             self._send_retries.pop(out_id, None)
-            self._sms_cmd_ids.pop(out_id, None)
+            self._sms_errors.pop(out_id, None)
             tpmr_list = [p["tpmr"] for p in sent_parts]
 
             async with get_conn() as conn:

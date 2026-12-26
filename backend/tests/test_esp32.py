@@ -2599,12 +2599,12 @@ def test_esp32_ae4_sms_timeout_and_retry_cmd_id():
             patch("app.services.esp32_manager.esp32_manager.send_sms_via_node", side_effect=_timeout_then_ok),
         ):
             await w._process_outbound_queue()
-            assert 101 in w._sms_cmd_ids
-            assert w._sms_cmd_ids[101] == seen_timeout_ids[0]
+            w = SimModemWorker(mm_inst, "1000000001", "001010000000001", "esp32://tcall-test", enabled=True)
             await w._process_outbound_queue()
         assert len(seen_timeout_ids) == 2
         assert seen_timeout_ids[0] == seen_timeout_ids[1]
-        assert 101 not in w._sms_cmd_ids
+        assert seen_timeout_ids[0].endswith("-sms-101-0")
+        assert 101 not in w._sms_errors
         assert 101 not in w._send_retries
 
         # 4. _process_outbound_queue drops cmd_id on RuntimeError (modem error / offline) so retry uses a new ID
@@ -2629,11 +2629,11 @@ def test_esp32_ae4_sms_timeout_and_retry_cmd_id():
             patch("app.services.esp32_manager.esp32_manager.send_sms_via_node", side_effect=_runtime_err_then_ok),
         ):
             await w._process_outbound_queue()
-            assert 102 not in w._sms_cmd_ids
+            assert w._sms_errors[102] == 1
             await w._process_outbound_queue()
         assert len(seen_err_ids) == 2
         assert seen_err_ids[0] != seen_err_ids[1]
-        assert 102 not in w._sms_cmd_ids
+        assert 102 not in w._sms_errors
 
         # 5. Double TimeoutError clears both _send_retries and _sms_cmd_ids when marking SendingError
         row_fail = {
@@ -2658,7 +2658,7 @@ def test_esp32_ae4_sms_timeout_and_retry_cmd_id():
             await w._process_outbound_queue()
         assert len(seen_fail_ids) == 2
         assert seen_fail_ids[0] == seen_fail_ids[1]
-        assert 103 not in w._sms_cmd_ids
+        assert 103 not in w._sms_errors
         assert 103 not in w._send_retries
 
     asyncio.run(_run())
