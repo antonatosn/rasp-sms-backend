@@ -2181,12 +2181,13 @@ class Esp32Manager:
         payload: dict[str, Any] | None = None,
         timeout: float = 40.0,
         raise_on_error: bool = True,
+        cmd_id: str | None = None,
     ) -> dict[str, Any]:
         sess = self.sessions.get(node_id)
         if sess is None or not sess.is_online():
             raise RuntimeError(f"ESP32 node '{node_id}' is offline")
 
-        cmd_id = self._next_cmd_id(node_id)
+        cmd_id = cmd_id or self._next_cmd_id(node_id)
         envelope: dict[str, Any] = {
             "type": cmd_type,
             "cmd_id": cmd_id,
@@ -2227,11 +2228,13 @@ class Esp32Manager:
         text: str,
         unicode_flag: bool,
         timeout: float = 45.0,
+        cmd_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Dispatch `send_sms` to an ESP32 T-Call node and return Gammu-compatible `sent_parts`."""
         parts_text = split_multipart(text, unicode_flag=unicode_flag)
         coding = "Unicode_No_Compression" if unicode_flag else "Default_No_Compression"
 
+        timeout = max(timeout, 15.0 + 10.0 * len(parts_text))
         res = await self.dispatch_command(
             node_id=node_id,
             cmd_type="send_sms",
@@ -2243,6 +2246,7 @@ class Esp32Manager:
                 "request_delivery_report": True,
             },
             timeout=timeout,
+            cmd_id=cmd_id,
         )
 
         raw_tpmrs = res.get("tpmrs")
