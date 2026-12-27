@@ -94,20 +94,52 @@ async def api_create_enrollment_token(
     user: CurrentUser = Depends(require_admin),
 ):
     origin = _infer_origin(request, body.server_origin)
-    return await agent_manager.create_enrollment_token(
+    res = await agent_manager.create_enrollment_token(
         label=body.label,
         max_uses=body.max_uses,
         ttl_hours=body.ttl_hours,
         created_by=user.id,
         server_origin=origin,
     )
+    tok_id = res.get("id") if isinstance(res, dict) else None
+    tok_prefix = res.get("token_prefix") if isinstance(res, dict) else ""
+    await record_security_event(
+        "agent_token_created",
+        severity="warn",
+        actor_user_id=user.id,
+        actor_username=user.username,
+        client_ip=extract_client_ip(request),
+        target=str(tok_id if tok_id is not None else body.label or "token"),
+        detail=(
+            f"Created agent enrollment token"
+            f"{f' #{tok_id}' if tok_id is not None else ''}"
+            f" (label={body.label!r}, max_uses={body.max_uses}, ttl_hours={body.ttl_hours}"
+            f"{f', prefix={tok_prefix}' if tok_prefix else ''})"
+        ),
+        alert_event="security.admin_action",
+    )
+    return res
 
 
 @router.delete("/tokens/{token_id}")
-async def api_revoke_enrollment_token(token_id: int, _: CurrentUser = Depends(require_admin)):
+async def api_revoke_enrollment_token(
+    token_id: int,
+    request: Request,
+    admin: CurrentUser = Depends(require_admin),
+):
     revoked = await agent_manager.revoke_enrollment_token(token_id)
     if not revoked:
         raise HTTPException(status_code=404, detail=f"Enrollment token #{token_id} not found")
+    await record_security_event(
+        "agent_token_deleted",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=str(token_id),
+        detail=f"Revoked agent enrollment token #{token_id}",
+        alert_event="security.admin_action",
+    )
     return {"ok": True, "revoked_id": token_id}
 
 

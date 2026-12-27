@@ -102,8 +102,8 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          mkdir -p dist "stage/rasp-sms-backend_${TAG}"
-          cp -r backend/app backend/sql backend/scripts backend/requirements.txt "stage/rasp-sms-backend_${TAG}/"
+          mkdir -p dist "stage/rasp-sms-backend_${TAG}/backend"
+          cp -r backend/app backend/sql backend/scripts backend/requirements.txt "stage/rasp-sms-backend_${TAG}/backend/"
           mkdir -p "stage/rasp-sms-backend_${TAG}/deploy"
           cp -r deploy/* "stage/rasp-sms-backend_${TAG}/deploy/"
           cp install.sh LICENSE README.md SECURITY.md "stage/rasp-sms-backend_${TAG}/"
