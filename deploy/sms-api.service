@@ -10,10 +10,41 @@ Group=smsapp
 WorkingDirectory=/opt/sms-app
 EnvironmentFile=/etc/sms-app/env
 Environment=PYTHONPATH=/opt/sms-app
-ExecStart=/opt/sms-app/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --timeout-graceful-shutdown 2 --ws-ping-interval 30 --ws-ping-timeout 45
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/sms-app/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-access-log --timeout-graceful-shutdown 2 --ws-ping-interval 30 --ws-ping-timeout 45
 Restart=always
 RestartSec=3
+
+# Process & filesystem sandboxing
 NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @clock @module @raw-io @debug
+UMask=0027
+
+# Resource bounds (1.5 GiB VM)
+MemoryHigh=512M
+MemoryMax=768M
+TasksMax=128
 
 [Install]
 WantedBy=multi-user.target

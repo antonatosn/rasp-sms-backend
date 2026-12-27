@@ -57,10 +57,7 @@ WEB_DIR="${WEB_DIR:-/var/www/sms-app}"
 ENV_DIR="/etc/sms-app"
 ENV_FILE="${ENV_DIR}/env"
 ADMIN_USER="${ADMIN_USER:-admin}"
-ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin1234}"
-if [[ -z "${ADMIN_PASSWORD}" ]]; then
-  ADMIN_PASSWORD="$(openssl rand -hex 12)"
-fi
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 
 log_info "Starting RaspSMS Backend installation from ${REPO_ROOT}..."
 export DEBIAN_FRONTEND=noninteractive
@@ -103,6 +100,9 @@ mkdir -p "${ENV_DIR}" "${APP_DIR}" "${WEB_DIR}"
 if [[ ! -f "${ENV_FILE}" ]]; then
   log_info "Generating environment configuration at ${ENV_FILE}..."
   APP_PW="$(openssl rand -hex 16)"
+  if [[ -z "${ADMIN_PASSWORD}" ]]; then
+    ADMIN_PASSWORD="$(openssl rand -hex 12)"
+  fi
   cat > "${ENV_FILE}" <<EOF
 APP_DB_PASSWORD=${APP_PW}
 DATABASE_URL=postgresql://smsapp:${APP_PW}@127.0.0.1:5432/sms
@@ -197,7 +197,9 @@ systemctl daemon-reload
 systemctl enable sms-api.service
 systemctl restart sms-api.service
 
-cp "${REPO_ROOT}/deploy/nginx-sms.conf" /etc/nginx/sites-available/sms-app
+if [[ ! -f /etc/nginx/sites-available/sms-app ]]; then
+  cp "${REPO_ROOT}/deploy/nginx-sms.conf" /etc/nginx/sites-available/sms-app
+fi
 ln -sf /etc/nginx/sites-available/sms-app /etc/nginx/sites-enabled/sms-app
 rm -f /etc/nginx/sites-enabled/default
 nginx -t

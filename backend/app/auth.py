@@ -153,11 +153,11 @@ async def ensure_initial_admin() -> None:
             row = await cur.fetchone()
             if row:
                 return
+            await cur.execute("SELECT id FROM app_user WHERE role = 'admin' AND is_active = true LIMIT 1")
+            if await cur.fetchone():
+                return
             raw_pw = (settings.initial_admin_password or "").strip()
             if not raw_pw:
-                await cur.execute("SELECT id FROM app_user WHERE role = 'admin' AND is_active = true LIMIT 1")
-                if await cur.fetchone():
-                    return
                 raise RuntimeError(
                     "INITIAL_ADMIN_PASSWORD must be configured in the environment to bootstrap the initial admin account."
                 )
