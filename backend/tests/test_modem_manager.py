@@ -201,6 +201,7 @@ def test_worker_status_reports_and_incoming_and_telemetry_db():
                 ]
             )
             mock_notify.assert_called_once_with("1000000001", "+306912345678", "Hi")
+            assert "Received SMS id=42" in w.logs[-1] and "Hi" not in w.logs[-1]
             assert mock_conn_in.commit.called
 
     asyncio.run(_run())

@@ -1363,14 +1363,13 @@ class AgentManager:
                 )
                 await conn.commit()
 
-        preview = text.replace("\n", " ")[:60]
-        self._log_agent(sess.agent_id, f"[{mk}] Received SMS id={inbox_id} from {sender}: {preview}")
+        self._log_agent(sess.agent_id, f"[{mk}] Received SMS id={inbox_id} from {sender} ({len(text)} chars)")
         if phone_id:
             from app.services.modem_manager import modem_manager
 
             w = modem_manager.workers.get(phone_id)
             if w is not None:
-                w.log(f"Received SMS id={inbox_id} from {sender} ({parts_count} part(s), {len(text)} chars): {preview}")
+                w.log(f"Received SMS id={inbox_id} from {sender} ({parts_count} part(s), {len(text)} chars)")
 
         return {
             "type": "event_ack",

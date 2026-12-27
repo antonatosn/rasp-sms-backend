@@ -16,12 +16,12 @@ logger = logging.getLogger("sms.security")
 def extract_client_ip(request: Request | None) -> str:
     if request is None:
         return ""
-    xff = (request.headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        return xff.split(",")[0].strip()[:64]
     xri = (request.headers.get("x-real-ip") or "").strip()
     if xri:
         return xri[:64]
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()[:64]
     if request.client and request.client.host:
         return str(request.client.host)[:64]
     return ""

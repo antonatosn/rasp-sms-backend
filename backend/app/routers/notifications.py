@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import CurrentUser, require_admin
 from app.config import settings
+from app.services.audit_service import extract_client_ip, record_security_event
 from app.services.notification_crypto import (
     CHANNEL_TYPES,
     EVENT_TYPES,
@@ -140,10 +141,11 @@ async def list_notification_channels(_: CurrentUser = Depends(require_admin)):
 @router.post("/channels", status_code=status.HTTP_201_CREATED)
 async def create_notification_channel(
     body: ChannelCreateRequest,
+    request: Request,
     user: CurrentUser = Depends(require_admin),
 ):
     try:
-        return await notification_service.create_channel(
+        created = await notification_service.create_channel(
             name=body.name,
             channel_type=body.channel_type,
             enabled=body.enabled,
@@ -158,6 +160,18 @@ async def create_notification_channel(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ch_id = created.get("id") if isinstance(created, dict) else None
+    await record_security_event(
+        "notification_channel_created",
+        severity="warn",
+        actor_user_id=user.id,
+        actor_username=user.username,
+        client_ip=extract_client_ip(request),
+        target=str(ch_id if ch_id is not None else body.name),
+        detail=f"Created notification channel '{body.name}' (type={body.channel_type}, enabled={body.enabled})",
+        alert_event="security.admin_action",
+    )
+    return created
 
 
 @router.get("/channels/{channel_id}")
@@ -175,7 +189,8 @@ async def get_notification_channel(
 async def update_notification_channel(
     channel_id: int,
     body: ChannelUpdateRequest,
-    _: CurrentUser = Depends(require_admin),
+    request: Request,
+    admin: CurrentUser = Depends(require_admin),
 ):
     try:
         updated = await notification_service.update_channel(
@@ -195,17 +210,42 @@ async def update_notification_channel(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail="Notification channel not found")
+    await record_security_event(
+        "notification_channel_updated",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=str(channel_id),
+        detail=(
+            f"Updated notification channel #{channel_id} "
+            f"(enabled={updated.get('enabled') if isinstance(updated, dict) else body.enabled}, "
+            f"secrets_updated={bool(body.secrets)}, secrets_cleared={bool(body.clear_secrets)})"
+        ),
+        alert_event="security.admin_action",
+    )
     return updated
 
 
 @router.delete("/channels/{channel_id}")
 async def delete_notification_channel(
     channel_id: int,
-    _: CurrentUser = Depends(require_admin),
+    request: Request,
+    admin: CurrentUser = Depends(require_admin),
 ):
     deleted = await notification_service.delete_channel(channel_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Notification channel not found")
+    await record_security_event(
+        "notification_channel_deleted",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=str(channel_id),
+        detail=f"Deleted notification channel #{channel_id}",
+        alert_event="security.admin_action",
+    )
     return {"ok": True, "id": channel_id}
 
 

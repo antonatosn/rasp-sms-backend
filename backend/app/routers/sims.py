@@ -1,11 +1,11 @@
 import asyncio
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from app.auth import CurrentUser, get_current_user, require_admin
 from app.db import get_conn
 from app.services.agent_manager import parse_agent_uri
-from app.services.audit_service import raise_safe_http_error
+from app.services.audit_service import extract_client_ip, raise_safe_http_error, record_security_event
 from app.services.forward_service import send_test_forward_email
 from app.services.modem_manager import modem_manager
 from app.services.system_manager import get_sim_service_status
@@ -261,12 +261,25 @@ async def send_sim_ussd(
 async def send_sim_at_command(
     phone_id: str,
     body: AtCommandRequest,
-    _: CurrentUser = Depends(require_admin),
+    request: Request,
+    admin: CurrentUser = Depends(require_admin),
 ):
     try:
         res = await modem_manager.send_at_command(phone_id, body.command)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"AT command failed: {exc}") from exc
+    raw_cmd = (body.command or "").strip()
+    cmd_verb = raw_cmd.splitlines()[0].split("=", 1)[0].split("?", 1)[0].split(" ", 1)[0][:32] if raw_cmd else "AT"
+    await record_security_event(
+        "sim_at_command_sent",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=phone_id,
+        detail=f"Sent AT command '{cmd_verb}' to SIM '{phone_id}'",
+        alert_event="security.admin_action",
+    )
     return res
 
 
@@ -292,6 +305,7 @@ async def get_sim_console_logs(
 async def update_sim(
     phone_id: str,
     body: SimUpdateRequest,
+    request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
     if not user.can_access_sim(phone_id):
@@ -338,7 +352,23 @@ async def update_sim(
             updated = await cur.fetchone()
             if body.active is not None or body.imsi is not None or body.device_path is not None:
                 await modem_manager.reload_sim(phone_id)
-            return updated
+    if body.forward_enabled is not None or body.forward_emails is not None or body.forward_sender is not None:
+        fwd_enabled = bool(updated.get("forward_enabled")) if updated else bool(body.forward_enabled)
+        fwd_emails = (updated.get("forward_emails") if updated else body.forward_emails) or []
+        await record_security_event(
+            "sim_forwarding_updated",
+            severity="warn",
+            actor_user_id=user.id,
+            actor_username=user.username,
+            client_ip=extract_client_ip(request),
+            target=phone_id,
+            detail=(
+                f"Updated SIM forwarding for '{phone_id}' "
+                f"(enabled={fwd_enabled}, email_count={len(fwd_emails)}, sender_updated={body.forward_sender is not None})"
+            ),
+            alert_event="security.admin_action",
+        )
+    return updated
 
 
 @router.post("/{phone_id}/forward/test")

@@ -194,6 +194,22 @@ async def delete_session(raw_token: str | None) -> None:
             await conn.commit()
 
 
+async def session_is_valid(raw_token: str | None) -> bool:
+    """Check a session again for long-lived connections such as /api/events."""
+    if not raw_token:
+        return False
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT 1 FROM app_session s JOIN app_user u ON u.id = s.user_id
+                WHERE s.token_hash = %s AND s.expires_at > now() AND u.is_active
+                """,
+                (hash_token(raw_token),),
+            )
+            return await cur.fetchone() is not None
+
+
 async def revoke_other_sessions(user_id: int, keep_raw_token: str | None = None) -> int:
     """Revoke all active sessions for `user_id`, optionally preserving the current session."""
     async with get_conn() as conn:
@@ -206,6 +222,7 @@ async def revoke_other_sessions(user_id: int, keep_raw_token: str | None = None)
             else:
                 await cur.execute("DELETE FROM app_session WHERE user_id = %s", (user_id,))
             revoked = cur.rowcount or 0
+            await cur.execute("DELETE FROM push_subscription WHERE user_id = %s", (user_id,))
             await conn.commit()
     return int(revoked)
 

@@ -117,7 +117,7 @@ async def api_list_esp32_nodes(_: CurrentUser = Depends(require_admin)):
 async def api_provision_esp32_node(
     body: ProvisionEsp32NodeBody,
     request: Request,
-    _: CurrentUser = Depends(require_admin),
+    admin: CurrentUser = Depends(require_admin),
 ):
     origin = _infer_origin(request, body.server_origin)
     effective_color = body.color or body.sim_color or "#10b981"
@@ -131,6 +131,17 @@ async def api_provision_esp32_node(
             board_revision=body.board_revision,
             server_origin=origin,
             create_sim=body.create_sim,
+        )
+        prov_id = (res.get("node_id") if isinstance(res, dict) else None) or body.node_id
+        await record_security_event(
+            "esp32_node_created",
+            severity="warn",
+            actor_user_id=admin.id,
+            actor_username=admin.username,
+            client_ip=extract_client_ip(request),
+            target=str(prov_id),
+            detail=f"Provisioned ESP32 node '{prov_id}' (board_revision={body.board_revision}, create_sim={body.create_sim})",
+            alert_event="security.admin_action",
         )
         return {"ok": True, **res}
     except ValueError as exc:
@@ -234,7 +245,8 @@ async def api_delete_esp32_node(
 async def api_send_esp32_command(
     node_id: str,
     body: Esp32CommandBody,
-    _: CurrentUser = Depends(require_admin),
+    request: Request,
+    admin: CurrentUser = Depends(require_admin),
 ):
     allowed_types = {
         "at",
@@ -320,6 +332,16 @@ async def api_send_esp32_command(
                 timeout=body.timeout,
                 raise_on_error=(cmd_type not in non_throwing_types),
             )
+        await record_security_event(
+            "esp32_command_sent",
+            severity="warn",
+            actor_user_id=admin.id,
+            actor_username=admin.username,
+            client_ip=extract_client_ip(request),
+            target=node_id,
+            detail=f"Sent command '{cmd_type}' to ESP32 node '{node_id}'",
+            alert_event="security.admin_action",
+        )
         return {"ok": True, "node_id": node_id, "command": cmd_type, "result": res}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -351,7 +373,7 @@ async def api_delete_esp32_sim_archive_entry(
 async def api_upload_esp32_ota_bin(
     node_id: str,
     request: Request,
-    _: CurrentUser = Depends(require_admin),
+    admin: CurrentUser = Depends(require_admin),
 ):
     _prune_ota_blobs()
     raw = await request.body()
@@ -381,6 +403,16 @@ async def api_upload_esp32_ota_bin(
             cmd_type="ota_update",
             payload={"url": ota_url, "sha256": sha256_hex},
             timeout=85.0,
+        )
+        await record_security_event(
+            "esp32_ota_uploaded",
+            severity="warn",
+            actor_user_id=admin.id,
+            actor_username=admin.username,
+            client_ip=extract_client_ip(request),
+            target=node_id,
+            detail=f"Uploaded OTA firmware to ESP32 node '{node_id}' (size_bytes={len(data)}, sha256={sha256_hex[:16]})",
+            alert_event="security.admin_action",
         )
         return {
             "ok": True,

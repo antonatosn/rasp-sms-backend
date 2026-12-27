@@ -655,6 +655,8 @@ def test_mfa_endpoints_audit_log_and_admin_reset():
     )
     assert audit_service.extract_client_ip(SimpleNamespace(headers={"x-real-ip": "5.6.7.8"}, client=None)) == "5.6.7.8"
     assert audit_service.extract_client_ip(SimpleNamespace(headers={}, client=None)) == ""
+    both = SimpleNamespace(headers={"x-forwarded-for": "forged, real", "x-real-ip": "real"}, client=None)
+    assert audit_service.extract_client_ip(both) == "real"
 
     test_app = FastAPI()
     test_app.include_router(auth_router.router)
@@ -732,3 +734,261 @@ def test_mfa_endpoints_audit_log_and_admin_reset():
         r_aud = tc.get("/api/system/security-audit?limit=50")
         assert r_aud.status_code == 200
         assert len(r_aud.json()["items"]) >= 4
+
+
+def test_password_change_removes_push_subscriptions():
+    from contextlib import asynccontextmanager
+
+    from app.auth import revoke_other_sessions
+
+    cur = MagicMock()
+
+    async def _execute(sql, params=()):
+        cur.rowcount = 3 if "app_session" in sql else 5
+
+    cur.execute = AsyncMock(side_effect=_execute)
+    conn = MagicMock()
+    conn.commit = AsyncMock()
+    conn.cursor = lambda: AsyncMock(__aenter__=AsyncMock(return_value=cur), __aexit__=AsyncMock(return_value=False))
+
+    @asynccontextmanager
+    async def _cm():
+        yield conn
+
+    with patch("app.auth.get_conn", _cm):
+        for token in ("current-token", None):
+            cur.execute.reset_mock()
+            assert asyncio.run(revoke_other_sessions(7, keep_raw_token=token)) == 3
+            calls = [c.args for c in cur.execute.await_args_list]
+            assert ("DELETE FROM push_subscription WHERE user_id = %s", (7,)) in calls
+
+
+def test_session_is_valid_checks_active_session():
+    from contextlib import asynccontextmanager
+
+    from app.auth import session_is_valid
+
+    cur = MagicMock()
+    cur.execute = AsyncMock()
+    cur.fetchone = AsyncMock(side_effect=[{"?column?": 1}, None])
+    conn = MagicMock()
+    conn.cursor = lambda: AsyncMock(__aenter__=AsyncMock(return_value=cur), __aexit__=AsyncMock(return_value=False))
+
+    @asynccontextmanager
+    async def _cm():
+        yield conn
+
+    assert asyncio.run(session_is_valid(None)) is False
+    assert asyncio.run(session_is_valid("")) is False
+    with patch("app.auth.get_conn", _cm):
+        assert asyncio.run(session_is_valid("tok-valid")) is True
+        assert asyncio.run(session_is_valid("tok-revoked")) is False
+
+
+def test_event_stream_ends_when_the_session_ends():
+    from app.auth import CurrentUser
+    from app.routers import events
+
+    async def _run():
+        user = CurrentUser(id=1, username="admin", role="admin", allowed_sims=[])
+        req = MagicMock()
+        req.is_disconnected = AsyncMock(return_value=False)
+        before = len(events.hub._subscribers)
+        check = AsyncMock(side_effect=[RuntimeError("database away"), True, False])
+        with patch.object(events, "SESSION_CHECK_SEC", 0.0), patch.object(events, "session_is_valid", check):
+            stream = (await events.sse_events(req, user)).body_iterator
+            assert '"type": "connected"' in await anext(stream)
+            for _ in range(2):
+                events.hub.broadcast({"type": "inbox_new", "phone_id": "simA"})
+                assert '"type": "inbox_new"' in await anext(stream)
+            events.hub.broadcast({"type": "inbox_new", "phone_id": "simA"})
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+        assert len(events.hub._subscribers) == before
+
+    asyncio.run(_run())
+
+
+def test_ai2_security_audit_events_coverage():
+    from contextlib import asynccontextmanager
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.auth import CurrentUser, get_current_user, require_admin
+    from app.routers import agents as agents_router
+    from app.routers import esp32 as esp32_router
+    from app.routers import notifications as notifications_router
+    from app.routers import push as push_router
+    from app.routers import sims as sims_router
+
+    recorded: list[tuple[str, dict]] = []
+
+    async def _capture(event_type: str, **kwargs):
+        recorded.append((event_type, kwargs))
+
+    push_state: dict[str, int] = {}
+
+    class _PushCur:
+        def __init__(self):
+            self._one = None
+
+        async def execute(self, sql: str, params=()):
+            q = " ".join(sql.split()).lower()
+            if q.startswith("select user_id from push_subscription"):
+                uid = push_state.get(params[0])
+                self._one = {"user_id": uid} if uid is not None else None
+            elif q.startswith("insert into push_subscription"):
+                push_state[params[1]] = params[0]
+                self._one = {"id": 11}
+            elif q.startswith("select * from sim where phone_id"):
+                self._one = {
+                    "phone_id": "1000000001",
+                    "forward_enabled": True,
+                    "forward_emails": ["alice@example.com"],
+                    "forward_sender": "relay@example.com",
+                }
+            else:
+                self._one = None
+
+        async def fetchone(self):
+            return self._one
+
+    @asynccontextmanager
+    async def _fake_conn():
+        conn = MagicMock()
+        conn.commit = AsyncMock()
+        conn.cursor = lambda: AsyncMock(__aenter__=AsyncMock(return_value=_PushCur()), __aexit__=AsyncMock(return_value=False))
+        yield conn
+
+    test_app = FastAPI()
+    test_app.include_router(sims_router.router)
+    test_app.include_router(notifications_router.router)
+    test_app.include_router(push_router.router)
+    test_app.include_router(agents_router.router)
+    test_app.include_router(esp32_router.router)
+
+    admin_user = CurrentUser(id=1, username="admin", role="admin", allowed_sims=["1000000001"])
+    test_app.dependency_overrides[get_current_user] = lambda: admin_user
+    test_app.dependency_overrides[require_admin] = lambda: admin_user
+    tc = TestClient(test_app)
+
+    headers = {"X-Real-IP": "198.51.100.10", "X-Forwarded-For": "203.0.113.99, 198.51.100.10"}
+
+    with (
+        patch("app.routers.sims.get_conn", _fake_conn),
+        patch("app.routers.push.get_conn", _fake_conn),
+        patch("app.routers.push.ensure_push_tables", AsyncMock()),
+        patch(
+            "app.routers.push.validate_external_url",
+            side_effect=lambda u, **_kw: u,
+        ),
+        patch("app.routers.sims.modem_manager.send_at_command", AsyncMock(return_value={"ok": True, "response": "OK"})),
+        patch("app.routers.notifications.notification_service.create_channel", AsyncMock(return_value={"id": 42, "name": "Ops"})),
+        patch("app.routers.notifications.notification_service.update_channel", AsyncMock(return_value={"id": 42, "enabled": False})),
+        patch("app.routers.notifications.notification_service.delete_channel", AsyncMock(return_value=True)),
+        patch(
+            "app.routers.agents.agent_manager.create_enrollment_token",
+            AsyncMock(return_value={"ok": True, "id": 5, "token": "agt_secret_tok", "token_prefix": "agt_secr"}),
+        ),
+        patch("app.routers.agents.agent_manager.revoke_enrollment_token", AsyncMock(return_value=True)),
+        patch(
+            "app.routers.esp32.esp32_manager.provision_node",
+            AsyncMock(return_value={"node_id": "tcall-test", "api_key": "tcall_secret_key"}),
+        ),
+        patch("app.routers.esp32.esp32_manager.dispatch_command", AsyncMock(return_value={"ok": True})),
+        patch("app.routers.sims.record_security_event", side_effect=_capture),
+        patch("app.routers.notifications.record_security_event", side_effect=_capture),
+        patch("app.routers.push.record_security_event", side_effect=_capture),
+        patch("app.routers.agents.record_security_event", side_effect=_capture),
+        patch("app.routers.esp32.record_security_event", side_effect=_capture),
+    ):
+        # 1. SIM forwarding changed (no email address leaked)
+        assert (
+            tc.patch(
+                "/api/sims/1000000001",
+                headers=headers,
+                json={"forward_enabled": True, "forward_emails": ["alice@example.com"]},
+            ).status_code
+            == 200
+        )
+        # 2. SIM AT command sent (no parameter/PIN leaked)
+        assert (
+            tc.post(
+                "/api/sims/1000000001/at-command",
+                headers=headers,
+                json={"command": "AT+CPIN=9876"},
+            ).status_code
+            == 200
+        )
+        # 3. Notification channel created, updated, deleted (no secrets leaked)
+        assert (
+            tc.post(
+                "/api/notifications/channels",
+                headers=headers,
+                json={"name": "Ops", "channel_type": "webhook", "secrets": {"webhook_url": "https://secret.example/hook"}},
+            ).status_code
+            == 201
+        )
+        assert tc.patch("/api/notifications/channels/42", headers=headers, json={"enabled": False}).status_code == 200
+        assert tc.delete("/api/notifications/channels/42", headers=headers).status_code == 200
+
+        # 4. Push subscribed for new device -> audited once; re-register same user -> NOT audited again
+        push_body = {
+            "endpoint": "https://fcm.googleapis.com/fcm/send/secret-device-token",
+            "p256dh": "P" * 24,
+            "auth": "A" * 16,
+        }
+        assert tc.post("/api/push/subscribe", headers=headers, json=push_body).status_code == 200
+        assert tc.post("/api/push/subscribe", headers=headers, json=push_body).status_code == 200
+
+        # 5. Agent enrollment token created & deleted (no raw token leaked)
+        assert tc.post("/api/agents/tokens", headers=headers, json={"label": "Lab"}).status_code == 200
+        assert tc.delete("/api/agents/tokens/5", headers=headers).status_code == 200
+
+        # 6. ESP32 node created, command sent, OTA uploaded (no API key or SMS text leaked)
+        assert tc.post("/api/esp32/nodes", headers=headers, json={"node_id": "tcall-test"}).status_code == 200
+        assert (
+            tc.post(
+                "/api/esp32/nodes/tcall-test/command",
+                headers=headers,
+                json={"type": "send_sms", "payload": {"to": "+15550100", "text": "SECRET OTP 9999"}},
+            ).status_code
+            == 200
+        )
+        assert (
+            tc.post(
+                "/api/esp32/nodes/tcall-test/ota-upload",
+                headers={**headers, "content-type": "application/octet-stream"},
+                content=b"\xe9" * 2048,
+            ).status_code
+            == 200
+        )
+    esp32_router._ota_blobs.clear()
+
+    event_types = [ev for ev, _ in recorded]
+    assert event_types == [
+        "sim_forwarding_updated",
+        "sim_at_command_sent",
+        "notification_channel_created",
+        "notification_channel_updated",
+        "notification_channel_deleted",
+        "push_subscription_added",
+        "agent_token_created",
+        "agent_token_deleted",
+        "esp32_node_created",
+        "esp32_command_sent",
+        "esp32_ota_uploaded",
+    ]
+    for _ev, kw in recorded:
+        assert kw["client_ip"] == "198.51.100.10"
+        blob = f"{kw.get('target', '')} {kw.get('detail', '')}"
+        for forbidden in (
+            "alice@example.com",
+            "9876",
+            "secret.example",
+            "secret-device-token",
+            "agt_secret_tok",
+            "tcall_secret_key",
+            "SECRET OTP",
+        ):
+            assert forbidden not in blob

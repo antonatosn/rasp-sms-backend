@@ -546,10 +546,9 @@ class SimModemWorker:
                 continue
 
             inbox_id = new_row["ID"] if new_row else None
-            preview = msg["text"].replace("\n", " ")[:60]
             self.log(
                 f"Received SMS id={inbox_id} from {msg['sender']} "
-                f"({msg.get('parts_count', 1)} part(s), {len(msg['text'])} chars): {preview}"
+                f"({msg.get('parts_count', 1)} part(s), {len(msg['text'])} chars)"
             )
             try:
                 from app.services.esp32_manager import esp32_manager

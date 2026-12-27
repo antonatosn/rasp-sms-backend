@@ -247,6 +247,7 @@ def test_agent_events_ack_idempotency_and_commands():
             )
             assert ack1 == {"type": "event_ack", "event_id": "evt_unique_1", "ok": True, "inbox_id": 901, "deduplicated": False}
             mock_notify_sms.assert_called_once()
+            assert "Received SMS id=901" in mgr.all_logs[-1] and "OTP" not in mgr.all_logs[-1]
 
             ack2 = await mgr.handle_agent_event(
                 "rpi-01",

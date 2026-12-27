@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from urllib.parse import urlparse
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.auth import CurrentUser, get_current_user
 from app.db import get_conn
+from app.services.audit_service import extract_client_ip, record_security_event
 from app.services.notification_crypto import validate_external_url
 from app.services.push_service import (
     ensure_push_tables,
@@ -66,6 +69,12 @@ async def subscribe_push(
         async with conn.cursor() as cur:
             await ensure_push_tables(cur)
             await cur.execute(
+                "SELECT user_id FROM push_subscription WHERE endpoint = %s",
+                (safe_endpoint,),
+            )
+            existing_sub = await cur.fetchone()
+            is_new_device = not existing_sub or int(existing_sub["user_id"]) != int(user.id)
+            await cur.execute(
                 """
                 INSERT INTO push_subscription (user_id, endpoint, p256dh, auth, user_agent, updated_at)
                 VALUES (%s, %s, %s, %s, %s, NOW())
@@ -82,6 +91,17 @@ async def subscribe_push(
             )
             row = await cur.fetchone()
             await conn.commit()
+    if is_new_device:
+        endpoint_host = (urlparse(safe_endpoint).hostname or "").strip()
+        await record_security_event(
+            "push_subscription_added",
+            severity="info",
+            actor_user_id=user.id,
+            actor_username=user.username,
+            client_ip=extract_client_ip(request),
+            target=endpoint_host or "push",
+            detail=f"Enabled web push notifications for '{user.username}' (host={endpoint_host or 'unknown'})",
+        )
     return {"ok": True, "id": row["id"] if row else None}
 
 
