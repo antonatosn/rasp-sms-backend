@@ -2953,6 +2953,8 @@ class Esp32Manager:
             sess.sms_config_error = ""
         if data.get("last_power_urc") is not None:
             sess.last_power_urc = str(data["last_power_urc"])[:80]
+        elif data.get("sms_quarantined_count") is not None:
+            sess.last_power_urc = ""
         if data.get("at_fail_streak") is not None:
             sess.at_fail_streak = int(data["at_fail_streak"])
         if data.get("hard_resets") is not None:
