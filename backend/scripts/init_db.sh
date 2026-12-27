@@ -8,7 +8,7 @@ mkdir -p /etc/sms-app
 chmod 700 /etc/sms-app
 if [ ! -f /etc/sms-app/env ]; then
   APP_PW=$(openssl rand -hex 16)
-  ADMIN_PW="admin1234"
+  ADMIN_PW=$(openssl rand -hex 12)
   cat > /etc/sms-app/env <<EOF
 APP_DB_PASSWORD=$APP_PW
 DATABASE_URL=postgresql://smsapp:$APP_PW@127.0.0.1:5432/sms

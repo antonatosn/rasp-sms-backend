@@ -517,6 +517,27 @@ def test_ensure_initial_admin_requires_explicit_password():
             await ensure_initial_admin()
             assert conn3.commit.await_count == 1
 
+        # 4. Existing active admin + configured initial password -> must NOT recreate deleted default admin
+        cur4 = MagicMock()
+        cur4.execute = AsyncMock()
+        cur4.fetchone = AsyncMock(side_effect=[None, {"id": 1}])
+        conn4 = MagicMock()
+        conn4.commit = AsyncMock()
+        conn4.cursor = lambda: AsyncMock(
+            __aenter__=AsyncMock(return_value=cur4), __aexit__=AsyncMock(return_value=False)
+        )
+
+        @asynccontextmanager
+        async def _cm4():
+            yield conn4
+
+        with (
+            patch("app.auth.get_conn", _cm4),
+            patch.object(settings, "initial_admin_password", "StrongBootstrap#2026"),
+        ):
+            await ensure_initial_admin()
+            assert conn4.commit.await_count == 0
+
     asyncio.run(_run())
 
 

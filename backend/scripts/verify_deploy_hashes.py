@@ -56,7 +56,7 @@ def main() -> int:
     parser.add_argument("--source", default="app", help="Local backend/app directory (default: app)")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--target", help="Local deployed directory to compare against")
-    group.add_argument("--ssh", help="SSH target (e.g. root@172.16.52.247)")
+    group.add_argument("--ssh", help="SSH target (e.g. root@192.0.2.10)")
     parser.add_argument(
         "--remote-dir",
         default="/opt/sms-app/app",
