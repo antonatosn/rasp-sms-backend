@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -75,6 +75,20 @@ def _resolve_oauth_redirect_uri(request: Request, provider: str, override: str |
     return f"{base}/api/notifications/oauth/{provider}/callback"
 
 
+# A file of its own, because the security headers in nginx block scripts inside a page
+_OAUTH_RESULT_JS = """(function () {
+  var data = JSON.parse(document.body.dataset.result);
+  document.querySelector("button").addEventListener("click", function () { window.close(); });
+  if (window.opener && !window.opener.closed) {
+    window.opener.postMessage(data, window.location.origin);
+  }
+  if (data.ok) {
+    setTimeout(function () { window.close(); }, 1500);
+  }
+})();
+"""
+
+
 def _render_oauth_result_html(ok: bool, message: str, channel_id: int | None = None, provider: str = "") -> str:
     safe_msg = html.escape(message)
     safe_title = "Connected" if ok else "Connection Failed"
@@ -86,7 +100,7 @@ def _render_oauth_result_html(ok: bool, message: str, channel_id: int | None = N
             "channel_id": channel_id,
             "message": message,
         }
-    ).replace("<", "\\u003c")
+    )
     color = "#10b981" if ok else "#ef4444"
     return f"""<!doctype html>
 <html lang="en">
@@ -101,23 +115,13 @@ def _render_oauth_result_html(ok: bool, message: str, channel_id: int | None = N
   button {{ background: #3b82f6; color: white; border: 0; border-radius: 8px; padding: 8px 16px; font-size: 13px; cursor: pointer; }}
 </style>
 </head>
-<body>
+<body data-result="{html.escape(payload)}">
   <div class="card">
     <h1>{safe_title}</h1>
     <p>{safe_msg}</p>
-    <button type="button" onclick="window.close()">Close Window</button>
+    <button type="button">Close Window</button>
   </div>
-  <script>
-    (function() {{
-      var data = {payload};
-      if (window.opener && !window.opener.closed) {{
-        window.opener.postMessage(data, window.location.origin);
-      }}
-      if (data.ok) {{
-        setTimeout(function() {{ window.close(); }}, 1500);
-      }}
-    }})();
-  </script>
+  <script src="/api/notifications/oauth/result.js"></script>
 </body>
 </html>"""
 
@@ -290,6 +294,11 @@ async def start_channel_oauth(
         return await notification_service.start_oauth_flow(channel_id, user.id, redirect_uri)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/oauth/result.js")
+async def oauth_result_script():
+    return Response(content=_OAUTH_RESULT_JS, media_type="text/javascript")
 
 
 @router.get("/oauth/{provider}/callback", response_class=HTMLResponse)

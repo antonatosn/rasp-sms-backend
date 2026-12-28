@@ -119,3 +119,11 @@ jobs:
 
       - name: Run ShellCheck on Bash scripts
         run: shellcheck -S error install.sh backend/scripts/init_db.sh deploy/cutover_to_sql.sh deploy/setup-letsencrypt.sh
+
+      - name: Load the nginx template
+        run: |
+          sudo mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
+          sudo cp deploy/nginx-hardening.conf /etc/nginx/conf.d/00-raspsms-hardening.conf
+          sudo cp deploy/nginx-security-headers.conf /etc/nginx/snippets/raspsms-security-headers.conf
+          sudo cp deploy/nginx-sms.conf /etc/nginx/sites-enabled/default
+          sudo nginx -t

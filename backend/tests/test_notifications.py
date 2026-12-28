@@ -901,6 +901,10 @@ def test_notifications_router_endpoints():
         assert client.get("/api/notifications/oauth/gmail/callback").status_code == 400
         r_cb_ok = client.get("/api/notifications/oauth/gmail/callback?code=abc&state=xyz")
         assert r_cb_ok.status_code == 200 and "raspsms_oauth_complete" in r_cb_ok.text
+        # The security headers in nginx allow scripts only from files, not inside the page
+        assert '<script src="/api/notifications/oauth/result.js">' in r_cb_ok.text and "onclick" not in r_cb_ok.text
+        r_js = client.get("/api/notifications/oauth/result.js")
+        assert r_js.status_code == 200 and "postMessage" in r_js.text
         r_cb_exp = client.get("/api/notifications/oauth/gmail/callback?code=abc&state=bad")
         assert r_cb_exp.status_code == 400 and "failed or expired" in r_cb_exp.text
 

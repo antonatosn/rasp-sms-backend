@@ -181,10 +181,11 @@ log_ok "Backend deployed to ${APP_DIR}."
 
 if [[ -n "${WEB_DIST_SRC}" && -d "${WEB_DIST_SRC}" ]]; then
   log_info "Copying prebuilt frontend assets from ${WEB_DIST_SRC} to ${WEB_DIR}..."
-  rm -rf "${WEB_DIR:?}/"*
+  # firmware/ and flasher/ belong to the ESP32 boards and are not part of the web app
+  find "${WEB_DIR:?}" -mindepth 1 -maxdepth 1 ! -name firmware ! -name flasher ! -name '.*' -exec rm -rf {} +
   cp -r "${WEB_DIST_SRC}/"* "${WEB_DIR}/"
   mkdir -p "${APP_DIR}/static"
-  cp -r "${WEB_DIR}/"* "${APP_DIR}/static/"
+  cp -r "${WEB_DIST_SRC}/"* "${APP_DIR}/static/"
   chown -R www-data:www-data "${WEB_DIR}"
   chmod -R a+rX "${WEB_DIR}"
   log_ok "Frontend assets installed to ${WEB_DIR}."
@@ -197,10 +198,11 @@ systemctl daemon-reload
 systemctl enable sms-api.service
 systemctl restart sms-api.service
 
-mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
-cp "${REPO_ROOT}/deploy/nginx-hardening.conf" /etc/nginx/conf.d/00-raspsms-hardening.conf
-cp "${REPO_ROOT}/deploy/nginx-security-headers.conf" /etc/nginx/snippets/raspsms-security-headers.conf
+# The three nginx files belong together. A server that already has the site file keeps its own versions
 if [[ ! -f /etc/nginx/sites-available/sms-app ]]; then
+  mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
+  cp "${REPO_ROOT}/deploy/nginx-hardening.conf" /etc/nginx/conf.d/00-raspsms-hardening.conf
+  cp "${REPO_ROOT}/deploy/nginx-security-headers.conf" /etc/nginx/snippets/raspsms-security-headers.conf
   cp "${REPO_ROOT}/deploy/nginx-sms.conf" /etc/nginx/sites-available/sms-app
 fi
 ln -sf /etc/nginx/sites-available/sms-app /etc/nginx/sites-enabled/sms-app
