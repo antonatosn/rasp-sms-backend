@@ -114,6 +114,13 @@ fi
 mkdir -p "${WEB_DIR}/.well-known/acme-challenge"
 chown -R www-data:www-data "${WEB_DIR}"
 
+mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
+if [[ -f "${SCRIPT_DIR}/nginx-hardening.conf" && ! -f /etc/nginx/conf.d/00-raspsms-hardening.conf ]]; then
+  cp "${SCRIPT_DIR}/nginx-hardening.conf" /etc/nginx/conf.d/00-raspsms-hardening.conf
+fi
+if [[ -f "${SCRIPT_DIR}/nginx-security-headers.conf" && ! -f /etc/nginx/snippets/raspsms-security-headers.conf ]]; then
+  cp "${SCRIPT_DIR}/nginx-security-headers.conf" /etc/nginx/snippets/raspsms-security-headers.conf
+fi
 if [[ -f "${SCRIPT_DIR}/nginx-sms.conf" && ! -f "${NGINX_SITE}" ]]; then
   cp "${SCRIPT_DIR}/nginx-sms.conf" "${NGINX_SITE}"
   ln -sf "${NGINX_SITE}" /etc/nginx/sites-enabled/sms-app

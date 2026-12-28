@@ -827,6 +827,12 @@ def test_ai2_security_audit_events_coverage():
         recorded.append((event_type, kwargs))
 
     push_state: dict[str, int] = {}
+    sim_row = {
+        "phone_id": "1000000001",
+        "forward_enabled": True,
+        "forward_emails": ["bob@example.com"],
+        "forward_sender": "relay@example.com",
+    }
 
     class _PushCur:
         def __init__(self):
@@ -841,12 +847,10 @@ def test_ai2_security_audit_events_coverage():
                 push_state[params[1]] = params[0]
                 self._one = {"id": 11}
             elif q.startswith("select * from sim where phone_id"):
-                self._one = {
-                    "phone_id": "1000000001",
-                    "forward_enabled": True,
-                    "forward_emails": ["alice@example.com"],
-                    "forward_sender": "relay@example.com",
-                }
+                self._one = dict(sim_row)
+            elif q.startswith("update sim set forward_"):
+                sim_row[q.split()[3]] = params[0]
+                self._one = None
             else:
                 self._one = None
 
@@ -911,6 +915,10 @@ def test_ai2_security_audit_events_coverage():
             ).status_code
             == 200
         )
+        # Saved again without a change: no second entry
+        body = {"color": "#222222", "forward_enabled": True, "forward_emails": ["alice@example.com"]}
+        assert tc.patch("/api/sims/1000000001", headers=headers, json=body).status_code == 200
+        assert len(recorded) == 1 and "to: a***@example.com" in recorded[0][1]["detail"]
         # 2. SIM AT command sent (no parameter/PIN leaked)
         assert (
             tc.post(
@@ -963,6 +971,20 @@ def test_ai2_security_audit_events_coverage():
             ).status_code
             == 200
         )
+        # 7. A command that fails or gets no answer leaves an entry too
+        lost = AsyncMock(side_effect=TimeoutError())
+        at = {"command": "AT+CCFC=0,3"}
+        with (
+            patch("app.routers.esp32.esp32_manager.dispatch_command", lost),
+            patch("app.routers.sims.modem_manager.send_at_command", lost),
+            patch("app.routers.sims.modem_manager.send_ussd", lost),
+        ):
+            node = "/api/esp32/nodes/b1"
+            assert tc.post(f"{node}/command", headers=headers, json={"type": "at", "payload": at}).status_code == 503
+            assert tc.post(f"{node}/ota-upload", headers=headers, content=b"\xe9" * 2048).status_code == 503
+            assert tc.post("/api/sims/1000000001/at-command", headers=headers, json=at).status_code == 400
+            ussd = {"code": "**21*+15550100#"}
+            assert tc.post("/api/sims/1000000001/ussd", headers=headers, json=ussd).status_code == 400
     esp32_router._ota_blobs.clear()
 
     event_types = [ev for ev, _ in recorded]
@@ -978,6 +1000,10 @@ def test_ai2_security_audit_events_coverage():
         "esp32_node_created",
         "esp32_command_sent",
         "esp32_ota_uploaded",
+        "esp32_command_sent",
+        "esp32_ota_uploaded",
+        "sim_at_command_sent",
+        "sim_ussd_sent",
     ]
     for _ev, kw in recorded:
         assert kw["client_ip"] == "198.51.100.10"
@@ -990,5 +1016,6 @@ def test_ai2_security_audit_events_coverage():
             "agt_secret_tok",
             "tcall_secret_key",
             "SECRET OTP",
+            "15550100",
         ):
             assert forbidden not in blob

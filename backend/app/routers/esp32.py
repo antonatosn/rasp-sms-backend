@@ -307,6 +307,16 @@ async def api_send_esp32_command(
         raw_dur = body.payload.get("duration_sec")
         if isinstance(raw_dur, bool) or not isinstance(raw_dur, int) or raw_dur < 0 or raw_dur > 1800:
             raise HTTPException(status_code=400, detail="duration_sec must be an integer between 0 and 1800")
+    await record_security_event(
+        "esp32_command_sent",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=node_id,
+        detail=f"Sent command '{cmd_type}' to ESP32 node '{node_id}'",
+        alert_event="security.admin_action",
+    )
     try:
         if cmd_type == "flush_sim":
             payload = body.payload or {}
@@ -332,16 +342,6 @@ async def api_send_esp32_command(
                 timeout=body.timeout,
                 raise_on_error=(cmd_type not in non_throwing_types),
             )
-        await record_security_event(
-            "esp32_command_sent",
-            severity="warn",
-            actor_user_id=admin.id,
-            actor_username=admin.username,
-            client_ip=extract_client_ip(request),
-            target=node_id,
-            detail=f"Sent command '{cmd_type}' to ESP32 node '{node_id}'",
-            alert_event="security.admin_action",
-        )
         return {"ok": True, "node_id": node_id, "command": cmd_type, "result": res}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -397,22 +397,22 @@ async def api_upload_esp32_ota_bin(
 
     origin = _infer_origin(request)
     ota_url = f"{origin}/api/esp32/ota-bin/{token}.bin"
+    await record_security_event(
+        "esp32_ota_uploaded",
+        severity="warn",
+        actor_user_id=admin.id,
+        actor_username=admin.username,
+        client_ip=extract_client_ip(request),
+        target=node_id,
+        detail=f"Uploaded OTA firmware to ESP32 node '{node_id}' (size_bytes={len(data)}, sha256={sha256_hex[:16]})",
+        alert_event="security.admin_action",
+    )
     try:
         res = await esp32_manager.dispatch_command(
             node_id=node_id,
             cmd_type="ota_update",
             payload={"url": ota_url, "sha256": sha256_hex},
             timeout=85.0,
-        )
-        await record_security_event(
-            "esp32_ota_uploaded",
-            severity="warn",
-            actor_user_id=admin.id,
-            actor_username=admin.username,
-            client_ip=extract_client_ip(request),
-            target=node_id,
-            detail=f"Uploaded OTA firmware to ESP32 node '{node_id}' (size_bytes={len(data)}, sha256={sha256_hex[:16]})",
-            alert_event="security.admin_action",
         )
         return {
             "ok": True,
