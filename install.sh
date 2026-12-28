@@ -197,6 +197,9 @@ systemctl daemon-reload
 systemctl enable sms-api.service
 systemctl restart sms-api.service
 
+mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
+cp "${REPO_ROOT}/deploy/nginx-hardening.conf" /etc/nginx/conf.d/00-raspsms-hardening.conf
+cp "${REPO_ROOT}/deploy/nginx-security-headers.conf" /etc/nginx/snippets/raspsms-security-headers.conf
 if [[ ! -f /etc/nginx/sites-available/sms-app ]]; then
   cp "${REPO_ROOT}/deploy/nginx-sms.conf" /etc/nginx/sites-available/sms-app
 fi
