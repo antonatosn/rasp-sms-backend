@@ -725,6 +725,12 @@ def test_mfa_endpoints_audit_log_and_admin_reset():
         r_dis2 = tc.post("/api/auth/mfa/disable", json={"current_password": pw_plain, "code": "000000"})
         assert r_dis2.status_code == 200 and r_dis2.json()["enabled"] is False
 
+        # The cookie is "Secure" with https only. Without TLS the browser would not keep it, and nobody could log in
+        creds = {"username": "admin", "password": pw_plain}
+        for scheme in ("http", "https"):
+            r_ok = TestClient(test_app, base_url=f"{scheme}://testserver").post("/api/auth/login", json=creds)
+            assert r_ok.status_code == 200 and ("secure" in r_ok.headers["set-cookie"].lower()) is (scheme == "https")
+
         # 6. Admin reset MFA endpoint (404 + 200)
         assert tc.post("/api/users/999/reset-mfa").status_code == 404
         r_rst = tc.post("/api/users/1/reset-mfa")

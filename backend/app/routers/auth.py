@@ -187,6 +187,7 @@ async def login(body: LoginRequest, request: Request, response: Response):
         value=token,
         max_age=max_age,
         httponly=True,
+        secure=request.url.scheme == "https",
         samesite="lax",
         path="/",
     )
