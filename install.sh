@@ -79,6 +79,7 @@ apt-get install -y --no-install-recommends \
   python3-pip \
   python3-dev \
   nginx \
+  logrotate \
   certbot \
   python3-certbot-nginx \
   exim4-daemon-light
