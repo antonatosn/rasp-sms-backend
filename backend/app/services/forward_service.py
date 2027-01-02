@@ -126,6 +126,7 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
                 # Dispatch unified notification channels (webhooks, SMTP/Gmail/Outlook, Telegram, Jira)
                 dispatched_channels = 0
                 email_channel_dispatched = False
+                dispatch_error: str | None = None
                 try:
                     dispatched_channels, email_channel_dispatched = await notification_service.emit_sms_received(
                         phone_id=msg.phone_id,
@@ -141,9 +142,20 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
                         channel_ids=selected_channel_ids,
                         email_recipients_override=recipients or None,
                         email_sender_override=sender_addr,
+                        raise_on_error=True,
                     )
                 except Exception as exc:
+                    dispatch_error = str(exc)[:500]
                     logger.warning("Notification dispatch error for SMS %s: %s", msg.part_ids, exc)
+
+                if dispatch_error is not None:
+                    # Leave forwarded_at unset so the worker retries enqueueing on the next sweep
+                    await cur.execute(
+                        "UPDATE inbox_meta SET forward_error = %s WHERE inbox_id = ANY(%s)",
+                        (dispatch_error, msg.part_ids),
+                    )
+                    await conn.commit()
+                    continue
 
                 # Legacy per-SIM email fallback only when no explicit channel list was set and no Email channel already delivered
                 needs_legacy_email = (

@@ -1630,3 +1630,314 @@ def test_multi_service_per_sim_forwarding_and_test_endpoint(monkeypatch: pytest.
         assert "No enabled and configured notification services" in r_none.json()["detail"]
 
 
+def test_pr23_copilot_review_regressions():
+    """Regression tests covering all 6 review findings on PR #23."""
+    from datetime import datetime, timezone
+    from app.auth import CurrentUser, get_current_user
+    from app.routers.sims import router as sims_router
+    from app.services.forward_service import process_pending_forwards
+    from app.services.notification_providers import build_webhook_payload, deliver_email_event
+
+    async def _run():
+        svc = NotificationService()
+
+        # 1. Failed channel dispatch (DB error) raises on emit_sms_received and leaves inbox_meta retryable
+        bad_cur = MagicMock()
+        bad_cur.execute = AsyncMock(side_effect=RuntimeError("DB connection dropped"))
+        bad_conn, _ = _mock_conn_ctx(bad_cur)
+        with patch("app.services.notification_service.get_conn", bad_conn):
+            with pytest.raises(RuntimeError, match="DB connection dropped"):
+                await svc.emit_sms_received(
+                    phone_id="1001",
+                    payload={"sender": "+1", "text": "OTP 1234"},
+                    channel_ids=[10],
+                )
+
+        now_utc = datetime.now(timezone.utc)
+        fwd_cur = MagicMock()
+        fwd_cur.execute = AsyncMock()
+        fwd_cur.fetchall = AsyncMock(
+            side_effect=[
+                [
+                    {
+                        "ID": 701,
+                        "ReceivingDateTime": datetime(2026, 12, 1, 10, 0, 0),
+                        "SenderNumber": "+306911111111",
+                        "UDH": "",
+                        "TextDecoded": "Important OTP",
+                        "RecipientID": "1001",
+                        "read_at": None,
+                        "forwarded_at": None,
+                        "imported_from_spool": False,
+                        "created_at": now_utc,
+                    }
+                ],
+                [
+                    {
+                        "phone_id": "1001",
+                        "label": "SIM 1",
+                        "forward_enabled": True,
+                        "forward_emails": [],
+                        "forward_sender": "SMS <noreply@example.com>",
+                        "forward_channel_ids": [10],
+                    }
+                ],
+            ]
+        )
+        fwd_conn, fwd_conn_obj = _mock_conn_ctx(fwd_cur)
+        with (
+            patch("app.services.forward_service.get_conn", fwd_conn),
+            patch(
+                "app.services.forward_service.notification_service.emit_sms_received",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("temporary DB timeout"),
+            ),
+        ):
+            cnt = await process_pending_forwards(wait_for_multipart_seconds=0)
+            assert cnt == 0
+            assert fwd_conn_obj.commit.await_count == 1
+            sql_calls = [str(c.args[0]) for c in fwd_cur.execute.call_args_list]
+            assert any("SET forward_error = %s" in s and "forwarded_at" not in s for s in sql_calls)
+            assert not any("SET forwarded_at = now()" in s for s in sql_calls)
+
+        # 2. Strip internal email override fields before delivering to webhooks (and in build_webhook_payload)
+        ev_with_overrides = NotificationEvent(
+            event_type="sms.received",
+            phone_id="1001",
+            sim_label="SIM 1",
+            payload={
+                "sender": "+306900000001",
+                "text": "Hello",
+                "_email_recipients_override": ["private@corp.test"],
+                "_email_sender_override": "Alerts <alerts@corp.test>",
+            },
+        )
+        wh_payload = build_webhook_payload({"preset": "generic"}, ev_with_overrides, delivery_id=1)
+        assert "_email_recipients_override" not in wh_payload["data"]
+        assert "_email_sender_override" not in wh_payload["data"]
+        assert wh_payload["data"]["sender"] == "+306900000001"
+
+        captured_events: list[NotificationEvent] = []
+
+        async def _capture_provider(ctype, cfg, secrets_d, event, **kw):
+            captured_events.append(event)
+            return DeliveryResult(ok=True, http_status=200, response_snippet="OK")
+
+        upd_cur = MagicMock()
+        upd_cur.execute = AsyncMock()
+        upd_conn, _ = _mock_conn_ctx(upd_cur)
+        with (
+            patch("app.services.notification_service.get_conn", upd_conn),
+            patch("app.services.notification_service.deliver_to_provider", side_effect=_capture_provider),
+        ):
+            await svc._attempt_delivery(
+                55,
+                {"id": 11, "channel_type": "webhook", "config": {"preset": "generic", "url": "https://h.test"}, "secret_config_enc": ""},
+                ev_with_overrides,
+            )
+        assert len(captured_events) == 1
+        assert "_email_recipients_override" not in captured_events[0].payload
+        assert "_email_sender_override" not in captured_events[0].payload
+
+        # 6. Preserve implicit provider sender addresses (Gmail 'me', SMTP smtp_username) against placeholder default
+        with patch(
+            "app.services.notification_providers.send_email_gmail",
+            new_callable=AsyncMock,
+            return_value=DeliveryResult(ok=True),
+        ) as mock_gmail:
+            await deliver_email_event(
+                "email_gmail",
+                {"client_id": "cid", "from_addr": "", "to": ["a@b.com"]},
+                {"client_secret": "s", "refresh_token": "r"},
+                ev_with_overrides,
+                sender_override="SMS <noreply@example.com>",
+            )
+            assert mock_gmail.await_args.kwargs["sender_override"] is None
+
+            await deliver_email_event(
+                "email_gmail",
+                {"client_id": "cid", "from_addr": "", "to": ["a@b.com"]},
+                {"client_secret": "s", "refresh_token": "r"},
+                ev_with_overrides,
+                sender_override="Custom <alerts@corp.test>",
+            )
+            assert mock_gmail.await_args.kwargs["sender_override"] == "Custom <alerts@corp.test>"
+
+        with patch(
+            "app.services.notification_providers.send_email_smtp",
+            new_callable=AsyncMock,
+            return_value=DeliveryResult(ok=True),
+        ) as mock_smtp:
+            # SMTP with smtp_username -> preserve implicit username instead of placeholder
+            await deliver_email_event(
+                "email_smtp",
+                {"smtp_host": "smtp.corp.test", "smtp_username": "bot@corp.test", "from_addr": "", "to": ["a@b.com"]},
+                {},
+                ev_with_overrides,
+                sender_override="SMS <noreply@example.com>",
+            )
+            assert mock_smtp.await_args.kwargs["sender_override"] is None
+
+            # SMTP with neither from_addr nor smtp_username -> still allows placeholder fallback
+            await deliver_email_event(
+                "email_smtp",
+                {"smtp_host": "127.0.0.1", "smtp_username": "", "from_addr": "", "to": ["a@b.com"]},
+                {},
+                ev_with_overrides,
+                sender_override="SMS <noreply@example.com>",
+            )
+            assert mock_smtp.await_args.kwargs["sender_override"] == "SMS <noreply@example.com>"
+
+    asyncio.run(_run())
+
+    # 3, 4, 5. Router tests: audit forward_channel_ids (None vs []), redact non-admin errors, and test legacy email fallback
+    sim_app = FastAPI()
+    sim_app.include_router(sims_router)
+    regular_user = CurrentUser(id=2, username="alice", role="user", allowed_sims=["1001"])
+    sim_app.dependency_overrides[get_current_user] = lambda: regular_user
+    client = TestClient(sim_app)
+
+    # 3. PATCH /api/sims/1001 changing forward_channel_ids from None -> [] triggers sim_forwarding_updated audit event
+    existing_sim = {
+        "phone_id": "1001",
+        "label": "SIM 1",
+        "forward_enabled": True,
+        "forward_emails": ["alice@example.com"],
+        "forward_sender": "SMS <noreply@example.com>",
+        "forward_channel_ids": None,
+    }
+    updated_sim = {**existing_sim, "forward_channel_ids": []}
+    patch_cur = MagicMock()
+    patch_cur.execute = AsyncMock()
+    patch_cur.fetchone = AsyncMock(side_effect=[existing_sim, updated_sim])
+    patch_conn, _ = _mock_conn_ctx(patch_cur)
+    with (
+        patch("app.routers.sims.get_conn", patch_conn),
+        patch("app.routers.sims.record_security_event", new_callable=AsyncMock) as mock_audit,
+    ):
+        r_patch = client.patch("/api/sims/1001", json={"forward_channel_ids": []})
+        assert r_patch.status_code == 200
+        mock_audit.assert_awaited_once()
+        assert mock_audit.await_args.args[0] == "sim_forwarding_updated"
+        assert "forward_channel_ids" in mock_audit.await_args.kwargs["detail"]
+        assert "channels=none" in mock_audit.await_args.kwargs["detail"]
+
+    # 4. Non-admin test_sim_forwarding hides raw response_snippet / internal URLs on both 200 and 400
+    t_cur = MagicMock()
+    t_cur.execute = AsyncMock()
+    t_cur.fetchone = AsyncMock(
+        return_value={"forward_sender": "", "forward_emails": [], "forward_channel_ids": [10, 11]}
+    )
+    t_conn, _ = _mock_conn_ctx(t_cur)
+    with (
+        patch("app.routers.sims.get_conn", t_conn),
+        patch(
+            "app.routers.sims.notification_service.test_sim_forwarding_channels",
+            new_callable=AsyncMock,
+            side_effect=[
+                [
+                    {
+                        "channel_id": 10,
+                        "channel_name": "Ops Telegram",
+                        "channel_type": "telegram",
+                        "provider_label": "Telegram Bot",
+                        "ok": True,
+                        "delivery_id": 1,
+                        "http_status": 200,
+                        "response_snippet": "secret-chat-id-12345",
+                        "error_message": None,
+                    },
+                    {
+                        "channel_id": 11,
+                        "channel_name": "Internal Jira",
+                        "channel_type": "jira",
+                        "provider_label": "Jira Server/DC",
+                        "ok": False,
+                        "delivery_id": 2,
+                        "http_status": 500,
+                        "response_snippet": "https://jira.internal.corp/secret",
+                        "error_message": "HTTP 500 from https://jira.internal.corp/secret",
+                    },
+                ],
+                [
+                    {
+                        "channel_id": 11,
+                        "channel_name": "Internal Jira",
+                        "channel_type": "jira",
+                        "provider_label": "Jira Server/DC",
+                        "ok": False,
+                        "delivery_id": 3,
+                        "http_status": 500,
+                        "response_snippet": "https://jira.internal.corp/secret",
+                        "error_message": "HTTP 500 from https://jira.internal.corp/secret",
+                    }
+                ],
+            ],
+        ),
+    ):
+        r_partial = client.post("/api/sims/1001/forward/test")
+        assert r_partial.status_code == 200
+        body_str = str(r_partial.json())
+        assert "jira.internal.corp" not in body_str
+        assert "secret-chat-id" not in body_str
+        assert r_partial.json()["channels"][1]["error_message"] == "Delivery failed"
+        assert "response_snippet" not in r_partial.json()["channels"][0]
+
+        r_all_fail = client.post("/api/sims/1001/forward/test")
+        assert r_all_fail.status_code == 400
+        assert "jira.internal.corp" not in r_all_fail.json()["detail"]
+        assert "Internal Jira" in r_all_fail.json()["detail"]
+
+    # 5. Automatic selection (channel_ids=None) + recipients + non-email channel ALSO tests legacy email fallback
+    admin_user = CurrentUser(id=1, username="admin", role="admin", allowed_sims=[])
+    sim_app.dependency_overrides[get_current_user] = lambda: admin_user
+
+    fb_cur = MagicMock()
+    fb_cur.execute = AsyncMock()
+    fb_cur.fetchone = AsyncMock(
+        return_value={"forward_sender": "SMS <noreply@example.com>", "forward_emails": ["ops@example.com"], "forward_channel_ids": None}
+    )
+    fb_conn, _ = _mock_conn_ctx(fb_cur)
+    with (
+        patch("app.routers.sims.get_conn", fb_conn),
+        patch(
+            "app.routers.sims.notification_service.test_sim_forwarding_channels",
+            new_callable=AsyncMock,
+            return_value=[
+                {
+                    "channel_id": 10,
+                    "channel_name": "Ops Telegram",
+                    "channel_type": "telegram",
+                    "provider_label": "Telegram Bot",
+                    "ok": True,
+                    "delivery_id": 4,
+                    "http_status": 200,
+                    "response_snippet": "OK",
+                    "error_message": None,
+                }
+            ],
+        ),
+        patch(
+            "app.routers.sims.send_test_forward_email",
+            new_callable=AsyncMock,
+            side_effect=[RuntimeError("SMTP relay refused"), None],
+        ) as mock_legacy_mail,
+    ):
+        # Telegram succeeds, legacy email fallback fails -> reported as partial failure (failed=1)
+        r_fb_fail = client.post("/api/sims/1001/forward/test")
+        assert r_fb_fail.status_code == 200
+        d1 = r_fb_fail.json()
+        assert d1["tested"] == 2 and d1["succeeded"] == 1 and d1["failed"] == 1
+        assert d1["channels"][1]["channel_name"] == "Default Email" and d1["channels"][1]["ok"] is False
+        assert "SMTP relay refused" in (d1["channels"][1]["error_message"] or "")
+
+        # Both Telegram and legacy email fallback succeed -> succeeded=2, failed=0
+        r_fb_ok = client.post("/api/sims/1001/forward/test")
+        assert r_fb_ok.status_code == 200
+        d2 = r_fb_ok.json()
+        assert d2["tested"] == 2 and d2["succeeded"] == 2 and d2["failed"] == 0
+        assert d2["channels"][1]["channel_name"] == "Default Email" and d2["channels"][1]["ok"] is True
+        assert mock_legacy_mail.await_count == 2
+
+
+

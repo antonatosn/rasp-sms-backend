@@ -321,7 +321,7 @@ def build_webhook_payload(
         "sim_label": ctx["sim_label"],
         "title": ctx["title"],
         "summary": ctx["summary"],
-        "data": event.payload,
+        "data": {k: v for k, v in (event.payload or {}).items() if not str(k).startswith("_")},
     }
 
 
@@ -799,7 +799,14 @@ async def deliver_email_event(
 
     clean_sender = (sender_override or "").strip()
     configured_from = str(config.get("from_addr") or "").strip()
-    if clean_sender and (clean_sender != _LEGACY_PLACEHOLDER_SENDER or not configured_from):
+    has_implicit_provider_sender = (
+        channel_type in ("email_gmail", "email_outlook")
+        or (channel_type == "email_smtp" and bool(str(config.get("smtp_username") or "").strip()))
+    )
+    if clean_sender and (
+        clean_sender != _LEGACY_PLACEHOLDER_SENDER
+        or (not configured_from and not has_implicit_provider_sender)
+    ):
         eff_sender: str | None = clean_sender
     else:
         eff_sender = None

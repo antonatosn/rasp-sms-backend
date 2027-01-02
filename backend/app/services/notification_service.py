@@ -47,6 +47,9 @@ RETRY_BACKOFF_SECONDS: tuple[int, ...] = (15, 60, 300, 900)
 RETRY_POLL_INTERVAL_SECONDS = 10.0
 OAUTH_STATE_TTL_MINUTES = 10
 DELIVERY_RETENTION_DAYS = 30
+_INTERNAL_EVENT_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {"_email_recipients_override", "_email_sender_override"}
+)
 
 
 def _serialize_event_payload_for_storage(event: NotificationEvent) -> str:
@@ -878,6 +881,7 @@ class NotificationService:
         channel_ids: list[int] | None = None,
         email_recipients_override: list[str] | None = None,
         email_sender_override: str | None = None,
+        raise_on_error: bool = False,
     ) -> tuple[int, bool]:
         """Internal fan-out returning (dispatched_count, email_channel_dispatched)."""
         if event_type not in VALID_EVENT_IDS or event_type == "*":
@@ -907,7 +911,12 @@ class NotificationService:
                 async with conn.cursor() as cur:
                     await cur.execute("SELECT * FROM notification_channel WHERE enabled = true ORDER BY id ASC")
                     channels = [dict(r) for r in await cur.fetchall()]
+        except AssertionError:
+            # DB pool not initialized (e.g. isolated unit test)
+            return 0, False
         except Exception as exc:
+            if raise_on_error:
+                raise
             logger.debug("Skipping notification emit for %s (DB unavailable): %s", event_type, sanitize_log_value(exc))
             return 0, False
 
@@ -987,6 +996,7 @@ class NotificationService:
         email_recipients_override: list[str] | None = None,
         email_sender_override: str | None = None,
         wait: bool = False,
+        raise_on_error: bool = True,
     ) -> tuple[int, bool]:
         """Fan out sms.received for a SIM and return (dispatched_count, email_channel_dispatched)."""
         return await self._dispatch_event_internal(
@@ -998,6 +1008,7 @@ class NotificationService:
             channel_ids=channel_ids,
             email_recipients_override=email_recipients_override,
             email_sender_override=email_sender_override,
+            raise_on_error=raise_on_error,
         )
 
     def fire_event(
@@ -1043,19 +1054,28 @@ class NotificationService:
         try:
             secrets_dict = await decrypt_secrets(channel_row.get("secret_config_enc"))
             override_kwargs: dict[str, Any] = {}
+            ev_payload = event.payload or {}
             if str(channel_row["channel_type"]) in EMAIL_CHANNEL_TYPES:
-                ev_payload = event.payload or {}
                 recips_ov = ev_payload.get("_email_recipients_override")
                 sender_ov = ev_payload.get("_email_sender_override")
                 if isinstance(recips_ov, list) and recips_ov:
                     override_kwargs["recipients_override"] = [str(r) for r in recips_ov if str(r).strip()]
                 if isinstance(sender_ov, str) and sender_ov.strip():
                     override_kwargs["sender_override"] = sender_ov.strip()
+            provider_event = NotificationEvent(
+                event_type=event.event_type,
+                phone_id=event.phone_id,
+                sim_label=event.sim_label,
+                payload={
+                    k: v for k, v in ev_payload.items() if k not in _INTERNAL_EVENT_PAYLOAD_KEYS
+                },
+                timestamp=event.timestamp,
+            )
             result = await deliver_to_provider(
                 str(channel_row["channel_type"]),
                 cfg,
                 secrets_dict,
-                event,
+                provider_event,
                 channel_id=int(channel_row["id"]),
                 delivery_id=delivery_id,
                 **override_kwargs,

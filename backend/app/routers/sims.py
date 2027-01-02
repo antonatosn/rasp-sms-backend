@@ -9,6 +9,7 @@ from app.services.agent_manager import parse_agent_uri
 from app.services.audit_service import extract_client_ip, raise_safe_http_error, record_security_event
 from app.services.forward_service import send_test_forward_email
 from app.services.modem_manager import modem_manager
+from app.services.notification_crypto import EMAIL_CHANNEL_TYPES, sanitize_log_value
 from app.services.notification_service import notification_service
 from app.services.system_manager import get_sim_service_status
 
@@ -387,10 +388,19 @@ async def update_sim(
             updated = await cur.fetchone()
             if body.active is not None or body.imsi is not None or body.device_path is not None:
                 await modem_manager.reload_sim(phone_id)
-    keys = ("forward_enabled", "forward_emails", "forward_sender")
-    changed = [k for k in keys if (existing.get(k) or None) != (updated.get(k) or None)] if updated else []
+    keys = ("forward_enabled", "forward_emails", "forward_sender", "forward_channel_ids")
+    changed: list[str] = []
+    if updated:
+        for k in keys:
+            if k == "forward_channel_ids":
+                if existing.get(k) != updated.get(k):
+                    changed.append(k)
+            elif (existing.get(k) or None) != (updated.get(k) or None):
+                changed.append(k)
     if changed:
         to = ", ".join(f"{e[:1]}***@{e.rpartition('@')[2]}" for e in updated.get("forward_emails") or [])
+        ch_ids = updated.get("forward_channel_ids")
+        ch_summary = "auto" if ch_ids is None else (",".join(str(i) for i in ch_ids) or "none")
         await record_security_event(
             "sim_forwarding_updated",
             severity="warn",
@@ -400,11 +410,27 @@ async def update_sim(
             target=phone_id,
             detail=(
                 f"Updated SIM forwarding for '{phone_id}' "
-                f"(changed: {', '.join(changed)}; enabled={bool(updated.get('forward_enabled'))}, to: {to or 'nobody'})"
+                f"(changed: {', '.join(changed)}; enabled={bool(updated.get('forward_enabled'))}, "
+                f"channels={ch_summary}, to: {to or 'nobody'})"
             ),
             alert_event="security.admin_action",
         )
     return updated
+
+
+def _sanitize_channel_test_result(item: dict, *, is_admin: bool) -> dict:
+    if is_admin:
+        return item
+    ok = bool(item.get("ok"))
+    return {
+        "channel_id": item.get("channel_id"),
+        "channel_name": item.get("channel_name"),
+        "channel_type": item.get("channel_type"),
+        "provider_label": item.get("provider_label"),
+        "ok": ok,
+        "delivery_id": item.get("delivery_id"),
+        "error_message": None if ok else "Delivery failed",
+    }
 
 
 @router.post("/{phone_id}/forward/test")
@@ -439,30 +465,79 @@ async def test_sim_forwarding(
         email_recipients=recipients or None,
         email_sender=sender or None,
     )
+    email_channel_tested = any(
+        str(r.get("channel_type") or "") in EMAIL_CHANNEL_TYPES
+        for r in channel_results
+    )
+    needs_legacy_email_test = (
+        requested_ids is None
+        and bool(recipients)
+        and not email_channel_tested
+    )
+
     if channel_results:
-        succeeded = sum(1 for r in channel_results if r["ok"])
-        failed = len(channel_results) - succeeded
+        all_results = list(channel_results)
+        if needs_legacy_email_test:
+            try:
+                await send_test_forward_email(phone_id, sender, recipients)
+                all_results.append(
+                    {
+                        "channel_id": None,
+                        "channel_name": "Default Email",
+                        "channel_type": "email_smtp",
+                        "provider_label": "Default Email",
+                        "ok": True,
+                        "delivery_id": None,
+                        "http_status": None,
+                        "response_snippet": f"Delivered to {len(recipients)} recipient(s)",
+                        "error_message": None,
+                    }
+                )
+            except Exception as exc:
+                all_results.append(
+                    {
+                        "channel_id": None,
+                        "channel_name": "Default Email",
+                        "channel_type": "email_smtp",
+                        "provider_label": "Default Email",
+                        "ok": False,
+                        "delivery_id": None,
+                        "http_status": None,
+                        "response_snippet": None,
+                        "error_message": sanitize_log_value(exc, 300),
+                    }
+                )
+
+        safe_results = [_sanitize_channel_test_result(r, is_admin=user.is_admin) for r in all_results]
+        succeeded = sum(1 for r in safe_results if r["ok"])
+        failed = len(safe_results) - succeeded
         if succeeded == 0:
-            errs = "; ".join(
-                f"{r['channel_name']}: {r.get('error_message') or 'Failed'}"
-                for r in channel_results
+            if user.is_admin:
+                errs = "; ".join(
+                    f"{r['channel_name']}: {r.get('error_message') or 'Failed'}"
+                    for r in safe_results
+                )
+                raise HTTPException(status_code=400, detail=f"Test forward failed: {errs}")
+            names = ", ".join(str(r["channel_name"]) for r in safe_results)
+            raise HTTPException(
+                status_code=400,
+                detail=f"Test forward failed for: {names}. Contact an administrator to review delivery logs.",
             )
-            raise HTTPException(status_code=400, detail=f"Test forward failed: {errs}")
         return {
             "ok": True,
-            "tested": len(channel_results),
+            "tested": len(safe_results),
             "succeeded": succeeded,
             "failed": failed,
-            "channels": channel_results,
+            "channels": safe_results,
             "recipients": recipients,
         }
 
     # Backward-compatible legacy SMTP fallback only when no explicit channel selection was saved and recipients exist
-    if requested_ids is None and recipients:
+    if needs_legacy_email_test:
         try:
             await send_test_forward_email(phone_id, sender, recipients)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to send test email: {exc}") from exc
+            raise_safe_http_error(400, "Failed to send test email", exc)
         return {
             "ok": True,
             "tested": 1,
