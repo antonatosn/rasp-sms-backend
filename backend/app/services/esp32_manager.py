@@ -831,9 +831,9 @@ class Esp32Manager:
                             """
                             INSERT INTO sim (
                                 phone_id, label, color, imsi, device_path, active,
-                                forward_enabled, forward_emails, forward_sender, created_at, updated_at
+                                forward_enabled, forward_emails, forward_sender, forward_channel_ids, created_at, updated_at
                             )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
                             """,
                             (
                                 effective_pid,
@@ -845,6 +845,7 @@ class Esp32Manager:
                                 bool(old_sim.get("forward_enabled", True)),
                                 old_sim.get("forward_emails") or [],
                                 old_sim.get("forward_sender") or "SMS <noreply@example.com>",
+                                old_sim.get("forward_channel_ids"),
                                 old_sim.get("created_at") or datetime.now(timezone.utc),
                             ),
                         )
@@ -1526,9 +1527,9 @@ class Esp32Manager:
                     """
                     INSERT INTO sim (
                         phone_id, label, color, imsi, device_path, active,
-                        forward_enabled, forward_emails, forward_sender, created_at, updated_at
+                        forward_enabled, forward_emails, forward_sender, forward_channel_ids, created_at, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
                     """,
                     (
                         new_pid,
@@ -1540,6 +1541,7 @@ class Esp32Manager:
                         bool(old_sim.get("forward_enabled", True)),
                         old_sim.get("forward_emails") or [],
                         old_sim.get("forward_sender") or "SMS <noreply@example.com>",
+                        old_sim.get("forward_channel_ids"),
                         old_sim.get("created_at") or datetime.now(timezone.utc),
                     ),
                 )

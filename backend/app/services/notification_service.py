@@ -15,11 +15,14 @@ from app.services.notification_crypto import (
     CHANNEL_TYPES,
     EMAIL_CHANNEL_TYPES,
     SECRET_FIELD_KEYS,
+    SUPPORTED_FORWARDING_SERVICES,
     VALID_EVENT_IDS,
     WEBHOOK_PRESETS,
     decrypt_secrets,
     encrypt_secrets,
+    evaluate_channel_readiness,
     matches_channel_filters,
+    provider_short_label,
     redact_channel_row,
     sanitize_log_value,
     validate_external_url,
@@ -49,10 +52,15 @@ DELIVERY_RETENTION_DAYS = 30
 def _serialize_event_payload_for_storage(event: NotificationEvent) -> str:
     """Serialize NotificationEvent for DB storage, encrypting SMS text & sender when SMS_ENCRYPTION_KEY is set (U9)."""
     stored_payload = dict(event.payload or {})
-    for field in ("text", "sender"):
+    for field in ("text", "sender", "_email_sender_override"):
         val = stored_payload.get(field)
         if isinstance(val, str) and val:
             stored_payload[field] = encrypt_sms_text(val, table="notification_delivery")
+    recips = stored_payload.get("_email_recipients_override")
+    if isinstance(recips, list) and recips:
+        stored_payload["_email_recipients_override"] = [
+            encrypt_sms_text(str(r), table="notification_delivery") for r in recips if str(r).strip()
+        ]
     return json.dumps(
         {
             "event_type": event.event_type,
@@ -76,10 +84,15 @@ def _deserialize_stored_event(
         blob = json.loads(blob)
     blob = blob if isinstance(blob, dict) else {}
     payload = dict(blob.get("payload") or {})
-    for field in ("text", "sender"):
+    for field in ("text", "sender", "_email_sender_override"):
         val = payload.get(field)
         if isinstance(val, str) and val:
             payload[field] = decrypt_sms_text_safe(val, table="notification_delivery")
+    recips = payload.get("_email_recipients_override")
+    if isinstance(recips, list) and recips:
+        payload["_email_recipients_override"] = [
+            decrypt_sms_text_safe(str(r), table="notification_delivery") for r in recips if str(r).strip()
+        ]
     return NotificationEvent(
         event_type=str(blob.get("event_type") or fallback_event_type),
         phone_id=blob.get("phone_id") or fallback_phone_id,
@@ -269,6 +282,8 @@ class NotificationService:
                     );
                     CREATE INDEX IF NOT EXISTS notification_oauth_state_exp_idx
                         ON notification_oauth_state (expires_at);
+
+                    ALTER TABLE sim ADD COLUMN IF NOT EXISTS forward_channel_ids integer[] NULL;
                     """
                 )
                 await conn.commit()
@@ -346,6 +361,74 @@ class NotificationService:
                 )
                 rows = await cur.fetchall()
         return [await redact_channel_row(dict(r)) for r in rows]
+
+    async def list_forwarding_services(
+        self,
+        *,
+        is_admin: bool,
+        allowed_sims: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Return a safe, non-sensitive summary of all supported forwarding services and configured channels
+        for any authenticated user (no webhook URLs, chat IDs, email addresses, or secrets exposed).
+        """
+        channels = await self.list_channels()
+        allowed_set = set(allowed_sims or [])
+        safe_channels: list[dict[str, Any]] = []
+        has_ready_channel = False
+        has_ready_email = False
+
+        for ch in channels:
+            ctype = str(ch["channel_type"])
+            cfg = ch.get("config") if isinstance(ch.get("config"), dict) else {}
+            raw_sims = [s.strip() for s in (ch.get("sim_filter") or []) if s and s.strip()]
+            applies_to_all = len(raw_sims) == 0
+            visible_sims = raw_sims if is_admin else [s for s in raw_sims if s in allowed_set]
+            # Hide admin channels strictly scoped to SIMs this non-admin user cannot access
+            if not is_admin and not applies_to_all and not visible_sims:
+                continue
+
+            events = list(ch.get("events") or [])
+            handles_sms_received = "*" in events or "sms.received" in events
+            is_email = ctype in EMAIL_CHANNEL_TYPES
+            ready = bool(ch.get("ready"))
+            preset: str | None = None
+            if ctype == "webhook":
+                preset = str(cfg.get("preset") or "generic").strip().lower()
+            elif ctype == "jira":
+                preset = str(cfg.get("deployment") or "cloud").strip().lower()
+
+            if ready and handles_sms_received:
+                has_ready_channel = True
+                if is_email:
+                    has_ready_email = True
+
+            safe_channels.append(
+                {
+                    "id": int(ch["id"]),
+                    "name": str(ch["name"]),
+                    "channel_type": ctype,
+                    "provider_label": str(ch.get("provider_label") or provider_short_label(ctype, cfg)),
+                    "preset": preset,
+                    "is_email": is_email,
+                    "is_default_email": bool(ch.get("is_default_email", False)),
+                    "enabled": bool(ch.get("enabled")),
+                    "configured": bool(ch.get("configured")),
+                    "ready": ready,
+                    "config_issue": ch.get("config_issue"),
+                    "has_default_recipients": bool(ch.get("has_default_recipients", False)),
+                    "handles_sms_received": handles_sms_received,
+                    "applies_to_all_sims": applies_to_all,
+                    "sim_filter": visible_sims,
+                }
+            )
+
+        return {
+            "supported_services": [dict(s) for s in SUPPORTED_FORWARDING_SERVICES],
+            "channels": safe_channels,
+            "has_ready_channel": has_ready_channel,
+            "has_ready_email": has_ready_email,
+        }
 
     async def get_channel(self, channel_id: int) -> dict[str, Any] | None:
         async with get_conn() as conn:
@@ -770,7 +853,21 @@ class NotificationService:
             pass
         return phone_id
 
-    async def emit_event(
+    async def _is_channel_row_configured(self, ch: dict[str, Any]) -> bool:
+        cfg = ch["config"] if isinstance(ch["config"], dict) else json.loads(ch["config"] or "{}")
+        enc = ch.get("secret_config_enc") or ""
+        secret_keys: list[str] = []
+        secret_error: str | None = None
+        if enc:
+            try:
+                dec = await decrypt_secrets(enc)
+                secret_keys = [k for k, v in dec.items() if v]
+            except ValueError as exc:
+                secret_error = str(exc)
+        configured, _ = evaluate_channel_readiness(str(ch["channel_type"]), cfg, secret_keys, secret_error)
+        return configured
+
+    async def _dispatch_event_internal(
         self,
         event_type: str,
         *,
@@ -778,16 +875,30 @@ class NotificationService:
         sim_label: str | None = None,
         payload: dict[str, Any] | None = None,
         wait: bool = False,
-    ) -> int:
-        """Fan out an event to all enabled matching notification channels."""
+        channel_ids: list[int] | None = None,
+        email_recipients_override: list[str] | None = None,
+        email_sender_override: str | None = None,
+    ) -> tuple[int, bool]:
+        """Internal fan-out returning (dispatched_count, email_channel_dispatched)."""
         if event_type not in VALID_EVENT_IDS or event_type == "*":
-            return 0
+            return 0, False
+        if channel_ids is not None and len(channel_ids) == 0:
+            return 0, False
+
         resolved_label = sim_label if sim_label is not None else await self._lookup_sim_label(phone_id)
+        event_payload = dict(payload or {})
+        clean_recips = [r.strip() for r in (email_recipients_override or []) if r and r.strip()]
+        clean_sender = (email_sender_override or "").strip()
+        if clean_recips:
+            event_payload["_email_recipients_override"] = clean_recips
+        if clean_sender:
+            event_payload["_email_sender_override"] = clean_sender
+
         event = NotificationEvent(
             event_type=event_type,
             phone_id=phone_id,
             sim_label=resolved_label,
-            payload=dict(payload or {}),
+            payload=event_payload,
         )
         ctx = event.to_context()
 
@@ -798,14 +909,24 @@ class NotificationService:
                     channels = [dict(r) for r in await cur.fetchall()]
         except Exception as exc:
             logger.debug("Skipping notification emit for %s (DB unavailable): %s", event_type, sanitize_log_value(exc))
-            return 0
+            return 0, False
 
-        matched = [ch for ch in channels if matches_channel_filters(ch, event_type, phone_id, ctx)]
+        allowed_id_set = {int(cid) for cid in channel_ids} if channel_ids is not None else None
+        matched: list[dict[str, Any]] = []
+        for ch in channels:
+            if allowed_id_set is not None and int(ch["id"]) not in allowed_id_set:
+                continue
+            if not matches_channel_filters(ch, event_type, phone_id, ctx):
+                continue
+            if not await self._is_channel_row_configured(ch):
+                continue
+            matched.append(ch)
         if not matched:
-            return 0
+            return 0, False
 
         delivery_jobs: list[tuple[int, dict[str, Any]]] = []
         event_blob = _serialize_event_payload_for_storage(event)
+        email_dispatched = any(str(ch["channel_type"]) in EMAIL_CHANNEL_TYPES for ch in matched)
 
         async with get_conn() as conn:
             async with conn.cursor() as cur:
@@ -829,7 +950,55 @@ class NotificationService:
         tasks = [self._spawn(self._attempt_delivery(did, ch, event)) for did, ch in delivery_jobs]
         if wait and tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        return len(delivery_jobs)
+        return len(delivery_jobs), email_dispatched
+
+    async def emit_event(
+        self,
+        event_type: str,
+        *,
+        phone_id: str | None = None,
+        sim_label: str | None = None,
+        payload: dict[str, Any] | None = None,
+        wait: bool = False,
+        channel_ids: list[int] | None = None,
+        email_recipients_override: list[str] | None = None,
+        email_sender_override: str | None = None,
+    ) -> int:
+        """Fan out an event to all enabled matching notification channels."""
+        count, _ = await self._dispatch_event_internal(
+            event_type,
+            phone_id=phone_id,
+            sim_label=sim_label,
+            payload=payload,
+            wait=wait,
+            channel_ids=channel_ids,
+            email_recipients_override=email_recipients_override,
+            email_sender_override=email_sender_override,
+        )
+        return count
+
+    async def emit_sms_received(
+        self,
+        *,
+        phone_id: str,
+        sim_label: str | None = None,
+        payload: dict[str, Any] | None = None,
+        channel_ids: list[int] | None = None,
+        email_recipients_override: list[str] | None = None,
+        email_sender_override: str | None = None,
+        wait: bool = False,
+    ) -> tuple[int, bool]:
+        """Fan out sms.received for a SIM and return (dispatched_count, email_channel_dispatched)."""
+        return await self._dispatch_event_internal(
+            "sms.received",
+            phone_id=phone_id,
+            sim_label=sim_label,
+            payload=payload,
+            wait=wait,
+            channel_ids=channel_ids,
+            email_recipients_override=email_recipients_override,
+            email_sender_override=email_sender_override,
+        )
 
     def fire_event(
         self,
@@ -873,6 +1042,15 @@ class NotificationService:
 
         try:
             secrets_dict = await decrypt_secrets(channel_row.get("secret_config_enc"))
+            override_kwargs: dict[str, Any] = {}
+            if str(channel_row["channel_type"]) in EMAIL_CHANNEL_TYPES:
+                ev_payload = event.payload or {}
+                recips_ov = ev_payload.get("_email_recipients_override")
+                sender_ov = ev_payload.get("_email_sender_override")
+                if isinstance(recips_ov, list) and recips_ov:
+                    override_kwargs["recipients_override"] = [str(r) for r in recips_ov if str(r).strip()]
+                if isinstance(sender_ov, str) and sender_ov.strip():
+                    override_kwargs["sender_override"] = sender_ov.strip()
             result = await deliver_to_provider(
                 str(channel_row["channel_type"]),
                 cfg,
@@ -880,6 +1058,7 @@ class NotificationService:
                 event,
                 channel_id=int(channel_row["id"]),
                 delivery_id=delivery_id,
+                **override_kwargs,
             )
         except Exception as exc:
             result = DeliveryResult(ok=False, error_message=sanitize_log_value(exc, 400))
@@ -1084,6 +1263,101 @@ class NotificationService:
             "response_snippet": result.response_snippet,
             "error_message": result.error_message,
         }
+
+    async def test_sim_forwarding_channels(
+        self,
+        phone_id: str,
+        *,
+        channel_ids: list[int] | None = None,
+        email_recipients: list[str] | None = None,
+        email_sender: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Send a test sms.received notification through all enabled & configured channels matching a SIM."""
+        if channel_ids is not None and len(channel_ids) == 0:
+            return []
+
+        async with get_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT * FROM notification_channel WHERE enabled = true ORDER BY id ASC")
+                channels = [dict(r) for r in await cur.fetchall()]
+
+        allowed_id_set = {int(cid) for cid in channel_ids} if channel_ids is not None else None
+        matched: list[dict[str, Any]] = []
+        for ch in channels:
+            if allowed_id_set is not None and int(ch["id"]) not in allowed_id_set:
+                continue
+            events = list(ch.get("events") or [])
+            if "*" not in events and "sms.received" not in events:
+                continue
+            sim_filter = [s.strip() for s in (ch.get("sim_filter") or []) if s and s.strip()]
+            if sim_filter and phone_id not in sim_filter:
+                continue
+            if not await self._is_channel_row_configured(ch):
+                continue
+            matched.append(ch)
+
+        if not matched:
+            return []
+
+        sim_label = await self._lookup_sim_label(phone_id)
+        clean_recips = [r.strip() for r in (email_recipients or []) if r and r.strip()]
+        clean_sender = (email_sender or "").strip()
+        sample_payload: dict[str, Any] = {
+            "test": True,
+            "sender": "+306900000000",
+            "destination": "",
+            "text": f"This is a test SMS forward from RaspSMS Gateway for SIM {phone_id}.",
+            "status": "OK",
+        }
+        if clean_recips:
+            sample_payload["_email_recipients_override"] = clean_recips
+        if clean_sender:
+            sample_payload["_email_sender_override"] = clean_sender
+
+        event = NotificationEvent(
+            event_type="sms.received",
+            phone_id=phone_id,
+            sim_label=sim_label,
+            payload=sample_payload,
+        )
+        event_blob = _serialize_event_payload_for_storage(event)
+
+        results: list[dict[str, Any]] = []
+        for ch in matched:
+            cfg = ch["config"] if isinstance(ch["config"], dict) else json.loads(ch["config"] or "{}")
+            async with get_conn() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        INSERT INTO notification_delivery (
+                            channel_id, event_type, phone_id, status, attempts, max_attempts, event_payload
+                        )
+                        VALUES (%s, 'sms.received', %s, 'pending', 0, 1, %s::jsonb)
+                        RETURNING id
+                        """,
+                        (ch["id"], phone_id, event_blob),
+                    )
+                    drow = await cur.fetchone()
+                    await conn.commit()
+                    delivery_id = int(drow["id"])
+
+            res = await self._attempt_delivery(
+                delivery_id, ch, event, current_attempts=0, max_attempts=1
+            )
+            results.append(
+                {
+                    "channel_id": int(ch["id"]),
+                    "channel_name": str(ch["name"]),
+                    "channel_type": str(ch["channel_type"]),
+                    "provider_label": provider_short_label(str(ch["channel_type"]), cfg),
+                    "ok": res.ok,
+                    "delivery_id": delivery_id,
+                    "http_status": res.http_status,
+                    "response_snippet": res.response_snippet,
+                    "error_message": res.error_message,
+                }
+            )
+        return results
 
     async def retry_delivery(self, delivery_id: int) -> dict[str, Any]:
         async with get_conn() as conn:

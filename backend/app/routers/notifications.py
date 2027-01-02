@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from app.auth import CurrentUser, require_admin
+from app.auth import CurrentUser, get_current_user, require_admin
 from app.config import settings
 from app.services.audit_service import extract_client_ip, record_security_event
 from app.services.notification_crypto import (
@@ -135,6 +135,15 @@ async def get_notification_metadata(_: CurrentUser = Depends(require_admin)):
         "template_variables": list(TEMPLATE_VARIABLES),
         "secret_fields": {k: list(v) for k, v in SECRET_FIELD_KEYS.items()},
     }
+
+
+@router.get("/forwarding-services")
+async def list_forwarding_services(user: CurrentUser = Depends(get_current_user)):
+    """Return safe availability & readiness summary of all notification services for SIM forwarding."""
+    return await notification_service.list_forwarding_services(
+        is_admin=user.is_admin,
+        allowed_sims=user.allowed_sims,
+    )
 
 
 @router.get("/channels")

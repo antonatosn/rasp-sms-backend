@@ -21,17 +21,20 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from app.auth import CurrentUser, require_admin
+from app.auth import CurrentUser, get_current_user, require_admin
 from app.config import settings
 from app.routers.notifications import router as notifications_router
-from app.services.forward_service import _send_email_with_default_provider
+from app.routers.sims import router as sims_router
+from app.services.forward_service import _send_email_with_default_provider, process_pending_forwards
 from app.services.notification_crypto import (
     decrypt_secrets,
     derive_fernet_key,
     encrypt_secrets,
+    evaluate_channel_readiness,
     get_fernet,
     mask_secret,
     matches_channel_filters,
+    provider_short_label,
     redact_channel_row,
     render_template,
     reset_cached_fernet_key,
@@ -1251,4 +1254,379 @@ def test_provider_edge_cases_and_router_errors():
         assert client.patch("/api/notifications/channels/1", json={"name": ""}).status_code == 400
         assert client.post("/api/notifications/channels/1/test").status_code == 404
         assert client.post("/api/notifications/channels/1/oauth/start").status_code == 404
+
+
+def test_channel_readiness_and_forwarding_services_rbac(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "notification_encryption_key", "readiness-test-key")
+
+    # 1. evaluate_channel_readiness & provider_short_label across all 6 channel types
+    assert provider_short_label("webhook", {"preset": "slack"}) == "Slack Webhook"
+    assert provider_short_label("webhook", {"preset": "discord"}) == "Discord Webhook"
+    assert provider_short_label("webhook", {"preset": "teams"}) == "Teams Webhook"
+    assert provider_short_label("webhook", {"preset": "generic"}) == "Webhook"
+    assert provider_short_label("email_smtp", {}) == "Email (SMTP)"
+    assert provider_short_label("email_gmail", {}) == "Gmail API"
+    assert provider_short_label("email_outlook", {}) == "Outlook Graph"
+    assert provider_short_label("telegram", {}) == "Telegram Bot"
+    assert provider_short_label("jira", {"deployment": "cloud"}) == "Jira Cloud"
+    assert provider_short_label("jira", {"deployment": "server"}) == "Jira Server/DC"
+    assert provider_short_label("custom", {}) == "custom"
+
+    assert evaluate_channel_readiness("webhook", {"url": ""}, [])[0] is False
+    assert evaluate_channel_readiness("webhook", {"url": "https://h.example/a"}, []) == (True, None)
+    assert evaluate_channel_readiness("webhook", {"url": "https://h.example/a"}, [], secret_error="bad key")[0] is False
+
+    assert evaluate_channel_readiness("email_smtp", {}, [])[0] is False
+    assert evaluate_channel_readiness("email_smtp", {"smtp_host": "smtp.example.com"}, []) == (True, None)
+
+    assert evaluate_channel_readiness("email_gmail", {"client_id": ""}, [])[0] is False
+    assert evaluate_channel_readiness("email_gmail", {"client_id": "cid"}, [])[0] is False
+    assert evaluate_channel_readiness("email_gmail", {"client_id": "cid"}, ["client_secret"])[0] is False
+    assert evaluate_channel_readiness("email_gmail", {"client_id": "cid"}, ["client_secret", "refresh_token"]) == (True, None)
+
+    assert evaluate_channel_readiness("email_outlook", {"client_id": ""}, [])[0] is False
+    assert evaluate_channel_readiness("email_outlook", {"client_id": "cid"}, [])[0] is False
+    assert evaluate_channel_readiness("email_outlook", {"client_id": "cid", "auth_mode": "client_credentials"}, ["client_secret"])[0] is False
+    assert evaluate_channel_readiness(
+        "email_outlook",
+        {"client_id": "cid", "auth_mode": "client_credentials", "sender_mailbox": "a@b.com"},
+        ["client_secret"],
+    ) == (True, None)
+    assert evaluate_channel_readiness("email_outlook", {"client_id": "cid", "auth_mode": "oauth_delegated"}, ["client_secret"])[0] is False
+    assert evaluate_channel_readiness(
+        "email_outlook",
+        {"client_id": "cid", "auth_mode": "oauth_delegated"},
+        ["client_secret", "refresh_token"],
+    ) == (True, None)
+
+    assert evaluate_channel_readiness("telegram", {"chat_id": ""}, [])[0] is False
+    assert evaluate_channel_readiness("telegram", {"chat_id": "-1001"}, [])[0] is False
+    assert evaluate_channel_readiness("telegram", {"chat_id": "-1001"}, ["bot_token"]) == (True, None)
+
+    assert evaluate_channel_readiness("jira", {"base_url": ""}, [])[0] is False
+    assert evaluate_channel_readiness("jira", {"base_url": "https://j.example", "mode": "create_issue"}, ["api_token"])[0] is False
+    assert evaluate_channel_readiness("jira", {"base_url": "https://j.example", "mode": "add_comment"}, ["api_token"])[0] is False
+    assert evaluate_channel_readiness(
+        "jira",
+        {"base_url": "https://j.example", "deployment": "server", "auth_mode": "pat", "project_key": "OPS"},
+        [],
+    )[0] is False
+    assert evaluate_channel_readiness(
+        "jira",
+        {"base_url": "https://j.example", "deployment": "server", "auth_mode": "pat", "project_key": "OPS"},
+        ["api_token"],
+    ) == (True, None)
+    assert evaluate_channel_readiness(
+        "jira",
+        {"base_url": "https://j.example", "deployment": "cloud", "auth_mode": "basic", "project_key": "OPS", "email": ""},
+        ["api_token"],
+    )[0] is False
+    assert evaluate_channel_readiness(
+        "jira",
+        {"base_url": "https://j.example", "deployment": "cloud", "auth_mode": "basic", "project_key": "OPS", "email": "bot@j.example"},
+        ["api_token"],
+    ) == (True, None)
+    assert evaluate_channel_readiness("unknown", {}, [])[0] is False
+
+    # 2. list_forwarding_services RBAC & non-sensitive redaction
+    svc = NotificationService()
+
+    async def _run():
+        enc_tg = await encrypt_secrets({"bot_token": "12345:SECRET_BOT_TOKEN"})
+        enc_gmail_partial = await encrypt_secrets({"client_secret": "GOCSPX-secret"})
+        rows = [
+            {
+                "id": 1,
+                "name": "On-Call Telegram",
+                "channel_type": "telegram",
+                "enabled": True,
+                "is_default_email": False,
+                "events": ["sms.received"],
+                "sim_filter": [],
+                "sender_filter": "",
+                "keyword_filter": "",
+                "config": {"chat_id": "-100999888"},
+                "secret_config_enc": enc_tg,
+                "last_status": "sent",
+            },
+            {
+                "id": 2,
+                "name": "Unconnected Gmail",
+                "channel_type": "email_gmail",
+                "enabled": True,
+                "is_default_email": True,
+                "events": ["sms.received"],
+                "sim_filter": ["1001", "9999"],
+                "sender_filter": "",
+                "keyword_filter": "",
+                "config": {"client_id": "google-cid", "to": ["ops@secret.org"]},
+                "secret_config_enc": enc_gmail_partial,
+                "last_status": "",
+            },
+            {
+                "id": 3,
+                "name": "Admin-Only Slack",
+                "channel_type": "webhook",
+                "enabled": True,
+                "is_default_email": False,
+                "events": ["sms.received"],
+                "sim_filter": ["9999"],
+                "sender_filter": "",
+                "keyword_filter": "",
+                "config": {"url": "https://hooks.slack.com/services/SECRET", "preset": "slack"},
+                "secret_config_enc": "",
+                "last_status": "",
+            },
+        ]
+        cur = MagicMock()
+        cur.execute = AsyncMock()
+        cur.fetchall = AsyncMock(return_value=rows)
+        fake_conn, _ = _mock_conn_ctx(cur)
+
+        with patch("app.services.notification_service.get_conn", fake_conn):
+            admin_summary = await svc.list_forwarding_services(is_admin=True, allowed_sims=[])
+            user_summary = await svc.list_forwarding_services(is_admin=False, allowed_sims=["1001"])
+
+        assert len(admin_summary["supported_services"]) == 6
+        assert len(admin_summary["channels"]) == 3
+        assert admin_summary["has_ready_channel"] is True
+        assert admin_summary["has_ready_email"] is False  # Gmail missing refresh_token
+
+        # Non-admin must NOT see channel #3 (only for SIM 9999), must NOT see SIM 9999 or secrets/URLs/chat_id/email
+        assert [c["id"] for c in user_summary["channels"]] == [1, 2]
+        gmail_for_user = next(c for c in user_summary["channels"] if c["id"] == 2)
+        assert gmail_for_user["sim_filter"] == ["1001"]
+        assert gmail_for_user["configured"] is False
+        assert gmail_for_user["ready"] is False
+        assert "OAuth2" in (gmail_for_user["config_issue"] or "")
+        serialized_user = json.dumps(user_summary)
+        for sensitive in ("SECRET_BOT_TOKEN", "-100999888", "ops@secret.org", "hooks.slack.com", "9999"):
+            assert sensitive not in serialized_user
+
+    asyncio.run(_run())
+
+    # 3. GET /api/notifications/forwarding-services accessible to regular authenticated user
+    test_app = FastAPI()
+    test_app.include_router(notifications_router)
+    regular_user = CurrentUser(id=2, username="operator", role="user", allowed_sims=["1001"])
+    test_app.dependency_overrides[get_current_user] = lambda: regular_user
+    with patch(
+        "app.routers.notifications.notification_service.list_forwarding_services",
+        new_callable=AsyncMock,
+        return_value={"supported_services": [], "channels": [], "has_ready_channel": False, "has_ready_email": False},
+    ) as mock_list_fwd:
+        client = TestClient(test_app)
+        resp = client.get("/api/notifications/forwarding-services")
+        assert resp.status_code == 200
+        assert resp.json()["has_ready_channel"] is False
+        mock_list_fwd.assert_awaited_once_with(is_admin=False, allowed_sims=["1001"])
+
+
+def test_multi_service_per_sim_forwarding_and_test_endpoint(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "notification_encryption_key", "multi-fwd-key")
+    svc = NotificationService()
+
+    async def _run():
+        enc_tg = await encrypt_secrets({"bot_token": "123:TG_TOKEN"})
+        tg_ch = {
+            "id": 10,
+            "name": "Ops Telegram",
+            "channel_type": "telegram",
+            "enabled": True,
+            "is_default_email": False,
+            "events": ["sms.received"],
+            "sim_filter": [],
+            "sender_filter": "",
+            "keyword_filter": "",
+            "config": {"chat_id": "-100123"},
+            "secret_config_enc": enc_tg,
+        }
+        slack_ch = {
+            "id": 11,
+            "name": "Ops Slack",
+            "channel_type": "webhook",
+            "enabled": True,
+            "is_default_email": False,
+            "events": ["sms.received"],
+            "sim_filter": [],
+            "sender_filter": "",
+            "keyword_filter": "",
+            "config": {"url": "https://hooks.slack.com/services/T/B/C", "preset": "slack"},
+            "secret_config_enc": "",
+        }
+        smtp_ch = {
+            "id": 12,
+            "name": "Office SMTP",
+            "channel_type": "email_smtp",
+            "enabled": True,
+            "is_default_email": True,
+            "events": ["sms.received"],
+            "sim_filter": [],
+            "sender_filter": "",
+            "keyword_filter": "",
+            "config": {"smtp_host": "smtp.example.com", "from_addr": "alerts@company.com"},
+            "secret_config_enc": "",
+        }
+
+        # 1. emit_sms_received with explicit channel_ids=[10, 12] skips Slack (#11) and passes email override
+        cur = MagicMock()
+        cur.execute = AsyncMock()
+        cur.fetchall = AsyncMock(return_value=[tg_ch, slack_ch, smtp_ch])
+        cur.fetchone = AsyncMock(side_effect=[{"id": 901}, {"id": 902}])
+        fake_conn, _ = _mock_conn_ctx(cur)
+
+        with (
+            patch("app.services.notification_service.get_conn", fake_conn),
+            patch(
+                "app.services.notification_service.deliver_to_provider",
+                new_callable=AsyncMock,
+                return_value=DeliveryResult(ok=True, http_status=200, response_snippet="OK"),
+            ) as mock_deliver,
+        ):
+            cnt_empty, email_empty = await svc.emit_sms_received(
+                phone_id="1001", sim_label="SIM 1", payload={"sender": "+3069", "text": "Hi"}, channel_ids=[], wait=True
+            )
+            assert cnt_empty == 0 and email_empty is False
+
+            cnt, email_sent = await svc.emit_sms_received(
+                phone_id="1001",
+                sim_label="SIM 1",
+                payload={"sender": "+3069", "text": "OTP 9988"},
+                channel_ids=[10, 12],
+                email_recipients_override=["sim1@example.com"],
+                email_sender_override="SMS <noreply@example.com>",
+                wait=True,
+            )
+            assert cnt == 2
+            assert email_sent is True
+            called_types = [c.args[0] for c in mock_deliver.await_args_list]
+            assert called_types == ["telegram", "email_smtp"]
+            smtp_call_kwargs = mock_deliver.await_args_list[1].kwargs
+            assert smtp_call_kwargs["recipients_override"] == ["sim1@example.com"]
+
+        # 2. deliver_email_event should NOT let legacy placeholder overwrite channel's real from_addr
+        ev = NotificationEvent(event_type="sms.received", phone_id="1001", sim_label="SIM 1", payload={"sender": "+1", "text": "hi"})
+        with patch("app.services.notification_providers.send_email_smtp", new_callable=AsyncMock, return_value=DeliveryResult(ok=True)) as mock_smtp:
+            await deliver_email_event(
+                "email_smtp",
+                {"smtp_host": "smtp.example.com", "from_addr": "real@company.com"},
+                {},
+                ev,
+                sender_override="SMS <noreply@example.com>",
+                recipients_override=["custom@company.com"],
+            )
+            assert mock_smtp.await_args.kwargs["sender_override"] is None
+            assert mock_smtp.await_args.kwargs["recipients_override"] == ["custom@company.com"]
+
+        # 3. process_pending_forwards: disabled SIM does NOT dispatch channels; Telegram-only SIM increments count without SMTP
+        now_utc = datetime.now(timezone.utc)
+        inbox_rows = [
+            {
+                "ID": 201,
+                "ReceivingDateTime": now_utc,
+                "SenderNumber": "+3069111",
+                "UDH": "",
+                "TextDecoded": "Disabled SIM",
+                "RecipientID": "sim_off",
+                "read_at": None,
+                "forwarded_at": None,
+                "imported_from_spool": False,
+                "created_at": now_utc,
+            },
+            {
+                "ID": 202,
+                "ReceivingDateTime": now_utc,
+                "SenderNumber": "+3069222",
+                "UDH": "",
+                "TextDecoded": "Telegram only",
+                "RecipientID": "sim_tg",
+                "read_at": None,
+                "forwarded_at": None,
+                "imported_from_spool": False,
+                "created_at": now_utc,
+            },
+        ]
+        sim_rows = [
+            {"phone_id": "sim_off", "label": "Off", "forward_enabled": False, "forward_emails": [], "forward_sender": "", "forward_channel_ids": [10]},
+            {"phone_id": "sim_tg", "label": "TG", "forward_enabled": True, "forward_emails": ["old@example.com"], "forward_sender": "", "forward_channel_ids": [10]},
+        ]
+        f_cur = MagicMock()
+        f_cur.execute = AsyncMock()
+        f_cur.fetchall = AsyncMock(side_effect=[inbox_rows, sim_rows])
+        f_conn, _ = _mock_conn_ctx(f_cur)
+        with (
+            patch("app.services.forward_service.get_conn", f_conn),
+            patch("app.services.forward_service._send_smtp_sync") as mock_legacy,
+            patch(
+                "app.services.forward_service.notification_service.emit_sms_received",
+                new_callable=AsyncMock,
+                return_value=(1, False),
+            ) as mock_emit_sms,
+        ):
+            fwd_cnt = await process_pending_forwards()
+            assert fwd_cnt == 1
+            mock_emit_sms.assert_awaited_once()
+            assert mock_emit_sms.await_args.kwargs["phone_id"] == "sim_tg"
+            assert mock_emit_sms.await_args.kwargs["channel_ids"] == [10]
+            mock_legacy.assert_not_called()
+
+        # 4. test_sim_forwarding_channels across Telegram + Slack
+        t_cur = MagicMock()
+        t_cur.execute = AsyncMock()
+        t_cur.fetchall = AsyncMock(return_value=[tg_ch, slack_ch])
+        t_cur.fetchone = AsyncMock(side_effect=[{"label": "SIM 1"}, {"id": 950}, {"id": 951}])
+        t_conn, _ = _mock_conn_ctx(t_cur)
+        with (
+            patch("app.services.notification_service.get_conn", t_conn),
+            patch(
+                "app.services.notification_service.deliver_to_provider",
+                new_callable=AsyncMock,
+                return_value=DeliveryResult(ok=True, http_status=200, response_snippet="Sent"),
+            ),
+        ):
+            res_list = await svc.test_sim_forwarding_channels("1001", channel_ids=[10, 11])
+            assert len(res_list) == 2
+            assert all(r["ok"] for r in res_list)
+            assert [r["provider_label"] for r in res_list] == ["Telegram Bot", "Slack Webhook"]
+
+    asyncio.run(_run())
+
+    # 5. POST /api/sims/{phone_id}/forward/test router tests (multi-channel success, all-fail 400, no services 400)
+    sim_app = FastAPI()
+    sim_app.include_router(sims_router)
+    admin_user = CurrentUser(id=1, username="admin", role="admin", allowed_sims=[])
+    sim_app.dependency_overrides[get_current_user] = lambda: admin_user
+
+    s_cur = MagicMock()
+    s_cur.execute = AsyncMock()
+    s_cur.fetchone = AsyncMock(
+        return_value={"forward_sender": "", "forward_emails": [], "forward_channel_ids": [10]}
+    )
+    s_conn, _ = _mock_conn_ctx(s_cur)
+    with (
+        patch("app.routers.sims.get_conn", s_conn),
+        patch(
+            "app.routers.sims.notification_service.test_sim_forwarding_channels",
+            new_callable=AsyncMock,
+            side_effect=[
+                [{"channel_id": 10, "channel_name": "Ops Telegram", "channel_type": "telegram", "ok": True}],
+                [{"channel_id": 10, "channel_name": "Ops Telegram", "channel_type": "telegram", "ok": False, "error_message": "HTTP 401"}],
+                [],
+            ],
+        ),
+    ):
+        client = TestClient(sim_app)
+        r_ok = client.post("/api/sims/1001/forward/test", json={"channel_ids": [10]})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["succeeded"] == 1
+        assert r_ok.json()["channels"][0]["channel_name"] == "Ops Telegram"
+
+        r_fail = client.post("/api/sims/1001/forward/test")
+        assert r_fail.status_code == 400
+        assert "HTTP 401" in r_fail.json()["detail"]
+
+        r_none = client.post("/api/sims/1001/forward/test")
+        assert r_none.status_code == 400
+        assert "No enabled and configured notification services" in r_none.json()["detail"]
+
 

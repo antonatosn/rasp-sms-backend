@@ -9,6 +9,7 @@ from app.services.agent_manager import parse_agent_uri
 from app.services.audit_service import extract_client_ip, raise_safe_http_error, record_security_event
 from app.services.forward_service import send_test_forward_email
 from app.services.modem_manager import modem_manager
+from app.services.notification_service import notification_service
 from app.services.system_manager import get_sim_service_status
 
 router = APIRouter(prefix="/api/sims", tags=["sims"])
@@ -23,6 +24,11 @@ class SimUpdateRequest(BaseModel):
     forward_enabled: bool | None = None
     forward_emails: list[str] | None = None
     forward_sender: str | None = None
+    forward_channel_ids: list[int] | None = None
+
+
+class ForwardTestRequest(BaseModel):
+    channel_ids: list[int] | None = None
 
 
 class UssdRequest(BaseModel):
@@ -72,6 +78,7 @@ async def list_sims(user: CurrentUser = Depends(get_current_user)):
                     s.forward_enabled,
                     s.forward_emails,
                     s.forward_sender,
+                    s.forward_channel_ids,
                     p."IMEI" AS imei,
                     p."NetName" AS net_name,
                     p."NetCode" AS net_code,
@@ -359,6 +366,21 @@ async def update_sim(
                     "UPDATE sim SET forward_sender = %s, updated_at = now() WHERE phone_id = %s",
                     (body.forward_sender.strip(), phone_id),
                 )
+            if "forward_channel_ids" in body.model_fields_set:
+                if body.forward_channel_ids is None:
+                    norm_ids = None
+                else:
+                    seen: set[int] = set()
+                    norm_ids = []
+                    for cid in body.forward_channel_ids:
+                        ival = int(cid)
+                        if ival > 0 and ival not in seen:
+                            seen.add(ival)
+                            norm_ids.append(ival)
+                await cur.execute(
+                    "UPDATE sim SET forward_channel_ids = %s, updated_at = now() WHERE phone_id = %s",
+                    (norm_ids, phone_id),
+                )
             await conn.commit()
 
             await cur.execute("SELECT * FROM sim WHERE phone_id = %s", (phone_id,))
@@ -386,20 +408,71 @@ async def update_sim(
 
 
 @router.post("/{phone_id}/forward/test")
-async def test_sim_forwarding(phone_id: str, user: CurrentUser = Depends(get_current_user)):
+async def test_sim_forwarding(
+    phone_id: str,
+    body: ForwardTestRequest | None = None,
+    user: CurrentUser = Depends(get_current_user),
+):
     if not user.can_access_sim(phone_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied for this SIM")
     async with get_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT forward_sender, forward_emails FROM sim WHERE phone_id = %s",
+                "SELECT forward_sender, forward_emails, forward_channel_ids FROM sim WHERE phone_id = %s",
                 (phone_id,),
             )
             row = await cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="SIM not found")
-    try:
-        await send_test_forward_email(phone_id, row["forward_sender"], row["forward_emails"] or [])
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to send test email: {exc}") from exc
-    return {"ok": True, "recipients": row["forward_emails"]}
+
+    requested_ids = (
+        body.channel_ids
+        if (body is not None and "channel_ids" in body.model_fields_set)
+        else row.get("forward_channel_ids")
+    )
+    recipients = [e.strip() for e in (row.get("forward_emails") or []) if e and e.strip()]
+    sender = row.get("forward_sender") or ""
+
+    channel_results = await notification_service.test_sim_forwarding_channels(
+        phone_id,
+        channel_ids=requested_ids,
+        email_recipients=recipients or None,
+        email_sender=sender or None,
+    )
+    if channel_results:
+        succeeded = sum(1 for r in channel_results if r["ok"])
+        failed = len(channel_results) - succeeded
+        if succeeded == 0:
+            errs = "; ".join(
+                f"{r['channel_name']}: {r.get('error_message') or 'Failed'}"
+                for r in channel_results
+            )
+            raise HTTPException(status_code=400, detail=f"Test forward failed: {errs}")
+        return {
+            "ok": True,
+            "tested": len(channel_results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "channels": channel_results,
+            "recipients": recipients,
+        }
+
+    # Backward-compatible legacy SMTP fallback only when no explicit channel selection was saved and recipients exist
+    if requested_ids is None and recipients:
+        try:
+            await send_test_forward_email(phone_id, sender, recipients)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to send test email: {exc}") from exc
+        return {
+            "ok": True,
+            "tested": 1,
+            "succeeded": 1,
+            "failed": 0,
+            "channels": [],
+            "recipients": recipients,
+        }
+
+    raise HTTPException(
+        status_code=400,
+        detail="No enabled and configured notification services are selected for this SIM.",
+    )

@@ -89,7 +89,7 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
                 r["TextDecoded"] = decrypt_sms_text_safe(r.get("TextDecoded"), table="inbox")
 
             await cur.execute(
-                "SELECT phone_id, label, forward_enabled, forward_emails, forward_sender FROM sim"
+                "SELECT phone_id, label, forward_enabled, forward_emails, forward_sender, forward_channel_ids FROM sim"
             )
             sim_map = {r["phone_id"]: r for r in await cur.fetchall()}
 
@@ -107,10 +107,27 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
                 sim_cfg = sim_map.get(msg.phone_id)
                 sim_label = (sim_cfg.get("label") if sim_cfg else None) or msg.phone_id
 
+                if sim_cfg is not None and not sim_cfg.get("forward_enabled", True):
+                    await cur.execute(
+                        "UPDATE inbox_meta SET forwarded_at = now(), forward_error = NULL WHERE inbox_id = ANY(%s)",
+                        (msg.part_ids,),
+                    )
+                    await conn.commit()
+                    continue
+
+                selected_channel_ids = sim_cfg.get("forward_channel_ids") if sim_cfg else None
+                recipients = (
+                    [e.strip() for e in (sim_cfg.get("forward_emails") or []) if e and e.strip()]
+                    if sim_cfg
+                    else []
+                )
+                sender_addr = (sim_cfg.get("forward_sender") if sim_cfg else None) or "SMS <noreply@example.com>"
+
                 # Dispatch unified notification channels (webhooks, SMTP/Gmail/Outlook, Telegram, Jira)
+                dispatched_channels = 0
+                email_channel_dispatched = False
                 try:
-                    await notification_service.emit_event(
-                        "sms.received",
+                    dispatched_channels, email_channel_dispatched = await notification_service.emit_sms_received(
                         phone_id=msg.phone_id,
                         sim_label=sim_label,
                         payload={
@@ -121,20 +138,31 @@ async def process_pending_forwards(wait_for_multipart_seconds: float = 8.0) -> i
                             "inbox_ids": msg.part_ids,
                             "received_at": msg.received_at.isoformat() if msg.received_at else None,
                         },
+                        channel_ids=selected_channel_ids,
+                        email_recipients_override=recipients or None,
+                        email_sender_override=sender_addr,
                     )
                 except Exception as exc:
                     logger.warning("Notification dispatch error for SMS %s: %s", msg.part_ids, exc)
 
-                if not sim_cfg or not sim_cfg["forward_enabled"] or not sim_cfg["forward_emails"]:
+                # Legacy per-SIM email fallback only when no explicit channel list was set and no Email channel already delivered
+                needs_legacy_email = (
+                    sim_cfg is not None
+                    and bool(sim_cfg.get("forward_enabled"))
+                    and bool(recipients)
+                    and selected_channel_ids is None
+                    and not email_channel_dispatched
+                )
+                if not needs_legacy_email:
                     await cur.execute(
                         "UPDATE inbox_meta SET forwarded_at = now(), forward_error = NULL WHERE inbox_id = ANY(%s)",
                         (msg.part_ids,),
                     )
                     await conn.commit()
+                    if dispatched_channels > 0:
+                        forwarded_count += 1
                     continue
 
-                recipients = [e.strip() for e in sim_cfg["forward_emails"] if e and e.strip()]
-                sender_addr = sim_cfg.get("forward_sender") or "SMS <noreply@example.com>"
                 subject = f"SMS from {msg.sender_number} to {msg.phone_id}"
 
                 try:

@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS app_session (
 );
 CREATE INDEX IF NOT EXISTS app_session_user_idx ON app_session (user_id);
 
--- SIM inventory & per-SIM configuration (including email forwarding)
+-- SIM inventory & per-SIM configuration (including multi-service message forwarding)
 CREATE TABLE IF NOT EXISTS sim (
     phone_id varchar(32) PRIMARY KEY,
     label varchar(120) NOT NULL DEFAULT '',
@@ -41,9 +41,11 @@ CREATE TABLE IF NOT EXISTS sim (
     forward_enabled boolean NOT NULL DEFAULT true,
     forward_emails text[] NOT NULL DEFAULT '{}'::text[],
     forward_sender varchar(160) NOT NULL DEFAULT 'SMS <noreply@example.com>',
+    forward_channel_ids integer[] NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE sim ADD COLUMN IF NOT EXISTS forward_channel_ids integer[] NULL;
 
 -- Many-to-many assignment of SIMs to non-admin users (admins see all SIMs)
 CREATE TABLE IF NOT EXISTS user_sim (

@@ -775,6 +775,9 @@ async def send_email_outlook(
     )
 
 
+_LEGACY_PLACEHOLDER_SENDER = "SMS <noreply@example.com>"
+
+
 async def deliver_email_event(
     channel_type: str,
     config: dict[str, Any],
@@ -782,6 +785,8 @@ async def deliver_email_event(
     event: NotificationEvent,
     *,
     channel_id: int | None = None,
+    sender_override: str | None = None,
+    recipients_override: list[str] | None = None,
 ) -> DeliveryResult:
     ctx = event.to_context()
     subj_tmpl = str(config.get("subject_template") or "").strip()
@@ -789,12 +794,44 @@ async def deliver_email_event(
     subject = render_template(subj_tmpl, ctx) if subj_tmpl else ctx["title"]
     body = render_template(body_tmpl, ctx) if body_tmpl else format_default_body(ctx)
 
+    cleaned_recipients = [r.strip() for r in (recipients_override or []) if r and r.strip()]
+    eff_recipients = cleaned_recipients if cleaned_recipients else None
+
+    clean_sender = (sender_override or "").strip()
+    configured_from = str(config.get("from_addr") or "").strip()
+    if clean_sender and (clean_sender != _LEGACY_PLACEHOLDER_SENDER or not configured_from):
+        eff_sender: str | None = clean_sender
+    else:
+        eff_sender = None
+
     if channel_type == "email_smtp":
-        return await send_email_smtp(config, secrets, subject=subject, body=body)
+        return await send_email_smtp(
+            config,
+            secrets,
+            sender_override=eff_sender,
+            recipients_override=eff_recipients,
+            subject=subject,
+            body=body,
+        )
     if channel_type == "email_gmail":
-        return await send_email_gmail(config, secrets, channel_id=channel_id, subject=subject, body=body)
+        return await send_email_gmail(
+            config,
+            secrets,
+            channel_id=channel_id,
+            sender_override=eff_sender,
+            recipients_override=eff_recipients,
+            subject=subject,
+            body=body,
+        )
     if channel_type == "email_outlook":
-        return await send_email_outlook(config, secrets, channel_id=channel_id, subject=subject, body=body)
+        return await send_email_outlook(
+            config,
+            secrets,
+            channel_id=channel_id,
+            recipients_override=eff_recipients,
+            subject=subject,
+            body=body,
+        )
     raise ValueError(f"Unsupported email channel type: {channel_type}")
 
 
@@ -1036,11 +1073,21 @@ async def deliver_to_provider(
     *,
     channel_id: int | None = None,
     delivery_id: int | None = None,
+    sender_override: str | None = None,
+    recipients_override: list[str] | None = None,
 ) -> DeliveryResult:
     if channel_type == "webhook":
         return await deliver_webhook(config, secrets, event, delivery_id=delivery_id)
     if channel_type in ("email_smtp", "email_gmail", "email_outlook"):
-        return await deliver_email_event(channel_type, config, secrets, event, channel_id=channel_id)
+        return await deliver_email_event(
+            channel_type,
+            config,
+            secrets,
+            event,
+            channel_id=channel_id,
+            sender_override=sender_override,
+            recipients_override=recipients_override,
+        )
     if channel_type == "telegram":
         return await deliver_telegram(config, secrets, event)
     if channel_type == "jira":

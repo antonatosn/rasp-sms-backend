@@ -34,6 +34,15 @@ EMAIL_CHANNEL_TYPES: frozenset[str] = frozenset(
 
 WEBHOOK_PRESETS: tuple[str, ...] = ("generic", "slack", "discord", "teams")
 
+SUPPORTED_FORWARDING_SERVICES: tuple[dict[str, str], ...] = (
+    {"type": "email_smtp", "group": "email", "label": "Email (SMTP)"},
+    {"type": "email_gmail", "group": "email", "label": "Email (Gmail API)"},
+    {"type": "email_outlook", "group": "email", "label": "Email (Outlook / M365)"},
+    {"type": "webhook", "group": "webhook", "label": "Webhook (HTTP / Slack / Discord / Teams)"},
+    {"type": "telegram", "group": "telegram", "label": "Telegram Bot"},
+    {"type": "jira", "group": "jira", "label": "Jira (Cloud / Server)"},
+)
+
 EVENT_TYPES: tuple[dict[str, str], ...] = (
     {"id": "sms.received", "group": "sms", "label": "Incoming SMS Received"},
     {"id": "sms.sent", "group": "sms", "label": "Outbound SMS Sent"},
@@ -221,6 +230,117 @@ def mask_secret(value: Any) -> str:
     return f"{text[:2]}••••{text[-2:]}"
 
 
+def provider_short_label(channel_type: str, config: dict[str, Any] | None = None) -> str:
+    """Return a concise human-readable provider label for UI badges and summaries."""
+    cfg = config if isinstance(config, dict) else {}
+    if channel_type == "webhook":
+        preset = str(cfg.get("preset") or "generic").strip().lower()
+        if preset == "slack":
+            return "Slack Webhook"
+        if preset == "discord":
+            return "Discord Webhook"
+        if preset == "teams":
+            return "Teams Webhook"
+        return "Webhook"
+    if channel_type == "email_smtp":
+        return "Email (SMTP)"
+    if channel_type == "email_gmail":
+        return "Gmail API"
+    if channel_type == "email_outlook":
+        return "Outlook Graph"
+    if channel_type == "telegram":
+        return "Telegram Bot"
+    if channel_type == "jira":
+        return "Jira Server/DC" if str(cfg.get("deployment") or "").strip().lower() == "server" else "Jira Cloud"
+    return channel_type
+
+
+def _has_configured_emails(raw: Any) -> bool:
+    if isinstance(raw, list):
+        return any(str(x).strip() for x in raw)
+    if isinstance(raw, str):
+        return any(x.strip() for x in re.split(r"[,;\n]+", raw))
+    return False
+
+
+def evaluate_channel_readiness(
+    channel_type: str,
+    config: dict[str, Any] | None,
+    secret_fields_set: list[str] | set[str],
+    secret_error: str | None = None,
+) -> tuple[bool, str | None]:
+    """Return (is_configured, reason_if_not) indicating whether a channel has all required config & credentials."""
+    if secret_error:
+        return False, secret_error
+
+    cfg = config if isinstance(config, dict) else {}
+    secrets_present = set(secret_fields_set or ())
+
+    if channel_type == "webhook":
+        if not str(cfg.get("url") or "").strip():
+            return False, "Webhook URL is missing"
+        return True, None
+
+    if channel_type == "email_smtp":
+        if not str(cfg.get("smtp_host") or "").strip():
+            return False, "SMTP host is missing"
+        return True, None
+
+    if channel_type == "email_gmail":
+        if not str(cfg.get("client_id") or "").strip():
+            return False, "Google OAuth Client ID is missing"
+        if "client_secret" not in secrets_present:
+            return False, "Google OAuth Client Secret is missing"
+        if "refresh_token" not in secrets_present:
+            return False, "Google OAuth2 account not connected"
+        return True, None
+
+    if channel_type == "email_outlook":
+        if not str(cfg.get("client_id") or "").strip():
+            return False, "Microsoft Client ID is missing"
+        if "client_secret" not in secrets_present:
+            return False, "Microsoft Client Secret is missing"
+        auth_mode = str(cfg.get("auth_mode") or "client_credentials").strip().lower()
+        if auth_mode == "oauth_delegated":
+            if "refresh_token" not in secrets_present:
+                return False, "Microsoft OAuth2 account not connected"
+        else:
+            if not str(cfg.get("sender_mailbox") or "").strip():
+                return False, "Sender mailbox is missing"
+        return True, None
+
+    if channel_type == "telegram":
+        if not str(cfg.get("chat_id") or "").strip():
+            return False, "Telegram chat ID is missing"
+        if "bot_token" not in secrets_present:
+            return False, "Telegram bot token is missing"
+        return True, None
+
+    if channel_type == "jira":
+        if not str(cfg.get("base_url") or "").strip():
+            return False, "Jira base URL is missing"
+        mode = str(cfg.get("mode") or "create_issue").strip().lower()
+        if mode == "add_comment":
+            if not str(cfg.get("issue_key") or "").strip():
+                return False, "Jira issue key is missing"
+        else:
+            if not str(cfg.get("project_key") or "").strip():
+                return False, "Jira project key is missing"
+        deployment = str(cfg.get("deployment") or "cloud").strip().lower()
+        auth_mode = str(cfg.get("auth_mode") or ("basic" if deployment == "cloud" else "pat")).strip().lower()
+        if auth_mode == "pat":
+            if "api_token" not in secrets_present:
+                return False, "Jira Personal Access Token is missing"
+        else:
+            email_or_user = str(cfg.get("email") or cfg.get("username") or "").strip()
+            has_pw = "api_token" in secrets_present or "password" in secrets_present
+            if not email_or_user or not has_pw:
+                return False, "Jira account email/username and API token are required"
+        return True, None
+
+    return False, f"Unsupported channel type '{channel_type}'"
+
+
 async def redact_channel_row(row: dict[str, Any]) -> dict[str, Any]:
     """Convert a DB notification_channel row into a safe API response object."""
     enc = row.get("secret_config_enc") or ""
@@ -246,11 +366,21 @@ async def redact_channel_row(row: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(cfg, dict):
         cfg = {}
 
+    ctype = str(row["channel_type"])
+    enabled = bool(row["enabled"])
+    configured, config_issue = evaluate_channel_readiness(ctype, cfg, secret_fields_set, secret_error)
+    has_default_recipients = _has_configured_emails(cfg.get("to")) if ctype in EMAIL_CHANNEL_TYPES else False
+
     return {
         "id": row["id"],
         "name": row["name"],
-        "channel_type": row["channel_type"],
-        "enabled": bool(row["enabled"]),
+        "channel_type": ctype,
+        "provider_label": provider_short_label(ctype, cfg),
+        "enabled": enabled,
+        "configured": configured,
+        "ready": enabled and configured,
+        "config_issue": config_issue,
+        "has_default_recipients": has_default_recipients,
         "is_default_email": bool(row.get("is_default_email", False)),
         "events": list(row.get("events") or []),
         "sim_filter": list(row.get("sim_filter") or []),
