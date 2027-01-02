@@ -18,6 +18,7 @@ from app.auth import (
     verify_password_and_rehash,
 )
 from app.config import settings
+from app.csrf import generate_csrf_token
 from app.db import get_conn
 from app.services.audit_service import extract_client_ip, record_security_event
 from app.services.sms_crypto import decrypt_sms_text, encrypt_sms_text
@@ -32,6 +33,30 @@ from app.services.totp_service import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+def _cookie_secure(request: Request) -> bool:
+    if settings.session_cookie_secure is not None:
+        return settings.session_cookie_secure
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if forwarded_proto:
+        return forwarded_proto == "https"
+    scheme = (request.url.scheme or str(request.scope.get("scheme") or "")).lower()
+    return scheme == "https"
+
+
+def _set_csrf_cookie(response: Response, request: Request, max_age: int) -> str:
+    csrf_token = generate_csrf_token()
+    response.set_cookie(
+        key=settings.csrf_cookie_name,
+        value=csrf_token,
+        max_age=max_age,
+        httponly=False,
+        secure=_cookie_secure(request),
+        samesite=settings.session_cookie_samesite,
+        path="/",
+    )
+    return csrf_token
 
 
 class LoginRequest(BaseModel):
@@ -182,15 +207,17 @@ async def login(body: LoginRequest, request: Request, response: Response):
 
     token, _expires = await create_session(user_row["id"])
     max_age = settings.session_ttl_hours * 3600
+    is_secure = _cookie_secure(request)
     response.set_cookie(
         key=settings.session_cookie_name,
         value=token,
         max_age=max_age,
         httponly=True,
-        secure=request.url.scheme == "https",
-        samesite="lax",
+        secure=is_secure,
+        samesite=settings.session_cookie_samesite,
         path="/",
     )
+    _set_csrf_cookie(response, request, max_age=max_age)
     await record_security_event(
         "login_success",
         severity="info",
@@ -209,16 +236,33 @@ async def login(body: LoginRequest, request: Request, response: Response):
 
 @router.post("/logout")
 async def logout(
+    request: Request,
     response: Response,
     sms_session: str | None = Cookie(default=None, alias=settings.session_cookie_name),
 ):
     await delete_session(sms_session)
-    response.delete_cookie(key=settings.session_cookie_name, path="/")
+    is_secure = _cookie_secure(request)
+    response.delete_cookie(
+        key=settings.session_cookie_name,
+        path="/",
+        httponly=True,
+        secure=is_secure,
+        samesite=settings.session_cookie_samesite,
+    )
+    response.delete_cookie(
+        key=settings.csrf_cookie_name,
+        path="/",
+        httponly=False,
+        secure=is_secure,
+        samesite=settings.session_cookie_samesite,
+    )
     return {"ok": True}
 
 
 @router.get("/me")
-async def me(user: CurrentUser = Depends(get_current_user)):
+async def me(request: Request, response: Response, user: CurrentUser = Depends(get_current_user)):
+    if not (request.cookies.get(settings.csrf_cookie_name) or "").strip():
+        _set_csrf_cookie(response, request, max_age=settings.session_ttl_hours * 3600)
     return {
         "id": user.id,
         "username": user.username,

@@ -1,13 +1,12 @@
 from contextlib import asynccontextmanager
 import logging
 import re
-from urllib.parse import urlparse
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
 
 from app.auth import ensure_auth_security_tables, ensure_initial_admin
 from app.config import settings
+from app.csrf import CSRFProtectionMiddleware, DEFAULT_EXEMPT_PREFIXES
 from app.db import close_db_pool, init_db_pool
 from app.routers import agents, auth, esp32, events, messages, notifications, push, sims, system, users
 from app.services.agent_manager import agent_manager
@@ -53,22 +52,6 @@ def install_log_redaction_filter() -> None:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s]: %(message)s")
 install_log_redaction_filter()
 
-_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_CSRF_EXEMPT_PREFIXES = (
-    "/api/esp32/heartbeat",
-    "/api/esp32/events",
-    "/api/agents/register",
-    "/api/agents/heartbeat",
-    "/api/agents/events",
-)
-
-
-def _normalize_origin_host(url_str: str) -> str:
-    parsed = urlparse((url_str or "").strip())
-    if not parsed.netloc:
-        return ""
-    return parsed.netloc.lower()
-
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -100,32 +83,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-
-@app.middleware("http")
-async def csrf_origin_guard(request: Request, call_next):
-    """Defense-in-depth CSRF Origin / Sec-Fetch-Site verification for cookie-authenticated mutations."""
-    if (
-        request.method in _MUTATING_METHODS
-        and settings.session_cookie_name in request.cookies
-        and not any(request.url.path.startswith(p) for p in _CSRF_EXEMPT_PREFIXES)
-    ):
-        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if sec_fetch_site == "cross-site":
-            return JSONResponse(status_code=403, content={"detail": "Cross-site state-changing request blocked"})
-        origin = (request.headers.get("origin") or "").strip()
-        if origin:
-            origin_host = _normalize_origin_host(origin)
-            allowed_hosts = set()
-            req_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip().lower()
-            if req_host:
-                allowed_hosts.add(req_host)
-            if settings.public_base_url:
-                pub_host = _normalize_origin_host(settings.public_base_url)
-                if pub_host:
-                    allowed_hosts.add(pub_host)
-            if allowed_hosts and origin_host not in allowed_hosts:
-                return JSONResponse(status_code=403, content={"detail": "Invalid request Origin header"})
-    return await call_next(request)
+app.add_middleware(
+    CSRFProtectionMiddleware,
+    session_cookie_name=settings.session_cookie_name,
+    csrf_cookie_name=settings.csrf_cookie_name,
+    csrf_header_name=settings.csrf_header_name,
+    exempt_prefixes=DEFAULT_EXEMPT_PREFIXES,
+)
 
 
 app.include_router(auth.router)
