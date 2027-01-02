@@ -1923,13 +1923,14 @@ def test_pr23_copilot_review_regressions():
             side_effect=[RuntimeError("SMTP relay refused"), None],
         ) as mock_legacy_mail,
     ):
-        # Telegram succeeds, legacy email fallback fails -> reported as partial failure (failed=1)
+        # Telegram succeeds, legacy email fallback fails -> reported as partial failure (failed=1) without leaking raw exception
         r_fb_fail = client.post("/api/sims/1001/forward/test")
         assert r_fb_fail.status_code == 200
         d1 = r_fb_fail.json()
         assert d1["tested"] == 2 and d1["succeeded"] == 1 and d1["failed"] == 1
         assert d1["channels"][1]["channel_name"] == "Default Email" and d1["channels"][1]["ok"] is False
-        assert "SMTP relay refused" in (d1["channels"][1]["error_message"] or "")
+        assert d1["channels"][1]["error_message"] == "Failed to send test email (check server logs)"
+        assert "SMTP relay refused" not in str(d1)
 
         # Both Telegram and legacy email fallback succeed -> succeeded=2, failed=0
         r_fb_ok = client.post("/api/sims/1001/forward/test")
@@ -1938,6 +1939,25 @@ def test_pr23_copilot_review_regressions():
         assert d2["tested"] == 2 and d2["succeeded"] == 2 and d2["failed"] == 0
         assert d2["channels"][1]["channel_name"] == "Default Email" and d2["channels"][1]["ok"] is True
         assert mock_legacy_mail.await_count == 2
+
+    # Legacy-only SMTP fallback failure (no notification channels) returns 400 without leaking raw exception
+    with (
+        patch("app.routers.sims.get_conn", fb_conn),
+        patch(
+            "app.routers.sims.notification_service.test_sim_forwarding_channels",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            "app.routers.sims.send_test_forward_email",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("SMTP auth failed"),
+        ),
+    ):
+        r_legacy_err = client.post("/api/sims/1001/forward/test")
+        assert r_legacy_err.status_code == 400
+        assert r_legacy_err.json()["detail"] == "Failed to send test email"
+        assert "SMTP auth failed" not in r_legacy_err.json()["detail"]
 
 
 

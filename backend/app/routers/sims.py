@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
@@ -13,6 +14,7 @@ from app.services.notification_crypto import EMAIL_CHANNEL_TYPES, sanitize_log_v
 from app.services.notification_service import notification_service
 from app.services.system_manager import get_sim_service_status
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/sims", tags=["sims"])
 
 
@@ -494,6 +496,11 @@ async def test_sim_forwarding(
                     }
                 )
             except Exception as exc:
+                logger.warning(
+                    "Default Email test forward failed for SIM %s: %s",
+                    sanitize_log_value(phone_id, 32),
+                    sanitize_log_value(exc, 300),
+                )
                 all_results.append(
                     {
                         "channel_id": None,
@@ -504,7 +511,7 @@ async def test_sim_forwarding(
                         "delivery_id": None,
                         "http_status": None,
                         "response_snippet": None,
-                        "error_message": sanitize_log_value(exc, 300),
+                        "error_message": "Failed to send test email (check server logs)",
                     }
                 )
 
@@ -537,7 +544,7 @@ async def test_sim_forwarding(
         try:
             await send_test_forward_email(phone_id, sender, recipients)
         except Exception as exc:
-            raise_safe_http_error(400, "Failed to send test email", exc)
+            raise_safe_http_error(exc, "Failed to send test email", status_code=400, log=logger)
         return {
             "ok": True,
             "tested": 1,
